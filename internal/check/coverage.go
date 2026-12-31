@@ -15,6 +15,7 @@ const (
 )
 
 func role(t types.Type) Role {
+	t = types.Unalias(t)
 	if _, ok := t.(*types.Chan); ok {
 		return Channel
 	}

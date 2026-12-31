@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -138,4 +139,148 @@ func TestReadmeExamples(t *testing.T) {
 		}
 		command(t, want, "check", dir)
 	}
+}
+
+func TestTrustBoundariesAndMultiPackageReplay(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires Lean")
+	}
+	root := t.TempDir()
+	// Create a simulated third-party module outside the application module,
+	// containing unsafe/goroutine internals that golemm must NOT analyze.
+	extDir := filepath.Join(root, "thirdparty")
+	if err := os.MkdirAll(extDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(filepath.Join(extDir, "go.mod"), "module example.com/extlib\n\ngo 1.26.0\n")
+	writeFile(filepath.Join(extDir, "extlib.go"), `package extlib
+import "unsafe"
+func Process(buf []byte) {
+	if len(buf) > 0 {
+		_ = unsafe.Sizeof(buf[0])
+		buf[0] = 42
+	}
+}
+func Label(n int) string {
+	if n > 0 {
+		return "pos"
+	}
+	return "zero"
+}
+`)
+
+	// Create the application module with an internal package + external imports.
+	appDir := filepath.Join(root, "app")
+	writeFile(filepath.Join(appDir, "go.mod"), "module example.com/myapp\n\ngo 1.26.0\n\nrequire example.com/extlib v0.0.0\n\nreplace example.com/extlib => ../thirdparty\n")
+	writeFile(filepath.Join(appDir, "calc", "calc.go"), `package calc
+
+type Summary struct {
+	Total int
+}
+
+func Sum(xs []int) Summary {
+	acc := 0
+	for i := 0; i < len(xs); i++ {
+		acc = acc + xs[i]
+	}
+	return Summary{Total: acc}
+}
+`)
+	writeFile(filepath.Join(appDir, "main.go"), `package main
+
+import (
+	"fmt"
+
+	"example.com/extlib"
+	"example.com/myapp/calc"
+)
+
+func main() {
+	xs := make([]int, 0)
+	xs = append(xs, 10)
+	xs = append(xs, 20)
+	res := calc.Sum(xs)
+	tag := extlib.Label(res.Total)
+	buf := make([]uint8, 4)
+	extlib.Process(buf)
+	fmt.Println(tag, res.Total)
+}
+`)
+
+	// Without a borrow contract for extlib.Process(buf), golemm must fail closed (exit 1).
+	command(t, 1, "check", appDir)
+
+	// With an explicit borrow contract for extlib.Process, golemm checks the internal
+	// packages (main + calc), skips extlib's unsafe implementation, verifies all boundaries
+	// and front-end translation in Lean, and records trusted deps in the certificate.
+	boundaryPath := filepath.Join(appDir, "golemm.boundaries.json")
+	writeFile(boundaryPath, `{
+  "contracts": [
+    {"package": "example.com/extlib", "symbol": "Process", "args": ["borrow"], "return": "none"}
+  ]
+}
+`)
+	certPath := filepath.Join(root, "app.json")
+	command(t, 0, "check", "-o", certPath, appDir)
+	command(t, 0, "verify", "-cert", certPath, appDir)
+
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		FrontendSHA256     string
+		BoundaryFileSHA256 string
+		Sources            []struct{ Name string }
+		Dependencies       []struct{ ImportPath string }
+		Boundaries         []struct {
+			Package string
+			Symbol  string
+		}
+		ExternalCalls []struct {
+			Package string
+			Symbol  string
+		}
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.FrontendSHA256 == "" || parsed.BoundaryFileSHA256 == "" {
+		t.Fatalf("missing frontend or boundary digest in certificate")
+	}
+	if len(parsed.Sources) != 2 {
+		t.Fatalf("expected 2 verified application sources (main + calc), got %+v", parsed.Sources)
+	}
+	if len(parsed.Dependencies) != 2 {
+		t.Fatalf("expected 2 trusted external deps (extlib + fmt), got %+v", parsed.Dependencies)
+	}
+	if len(parsed.ExternalCalls) != 3 {
+		t.Fatalf("expected 3 external boundary calls, got %+v", parsed.ExternalCalls)
+	}
+
+	// Mutating the boundary contract file must invalidate verification!
+	writeFile(boundaryPath, `{"contracts": [{"package": "example.com/extlib", "symbol": "Process", "args": ["borrow"], "return": "none"}]}`)
+	command(t, 2, "verify", "-cert", certPath, appDir)
+
+	// Introducing an S15 bug inside the internal package `calc` MUST be caught!
+	writeFile(filepath.Join(appDir, "calc", "calc.go"), `package calc
+
+type Summary struct {
+	Total int
+}
+
+func Sum(xs []int) Summary {
+	return Summary{Total: xs[0]}
+}
+`)
+	command(t, 1, "check", appDir)
 }

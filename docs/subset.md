@@ -1,4 +1,4 @@
-# golemm 0.1 language reference
+# golemm 0.2 language reference
 
 [Project](../README.md) · [Full normative grammar in Portuguese](research/subset.pt-BR.md) · [Verification](verification.md)
 
@@ -8,7 +8,7 @@ The accepted language is the intersection of valid Go 1.26 and the rules below. 
 
 **S01 · Target.** Check a finite snapshot for one of `linux/amd64`, `linux/arm64` or `darwin/arm64`. Each uses 64-bit int, standard gc sizes, ordinary Go semantics, no cgo, overlays, experimental modes or code injection. Changing the toolchain, target or source requires rechecking.
 
-**S02 · Closed package.** Exactly one directory of regular source files matching `^[A-Za-z][A-Za-z0-9]*[.]go$`. Every file declares package main. Exactly one `func main()`. No imports, init functions, mutable package variables, tests, platform suffixes, build tags, assembly, foreign objects, symlinks or compiler directives. Ordinary comments start with `// ` or are empty `//` lines. No continued comments or block comments. Subdirectories are separate packages. Metadata and documentation in the directory are outside the program.
+**S02 · Application module and imports.** Check the target `main` package together with every transitively imported internal package belonging to the same Go module. Every internal package directory must contain regular source files matching `^[A-Za-z][A-Za-z0-9]*[.]go$`, with no `init` functions, mutable package variables, tests, platform suffixes, build tags, assembly, foreign objects, symlinks or compiler directives. The entry package must declare `package main` and exactly one `func main()`. Explicit imports of the Go standard library and third-party modules are permitted, except `"unsafe"`, `"C"`, `"runtime/cgo"`, blank (`_`) imports and dot (`.`) imports. Ordinary comments start with `// ` or are empty `//` lines; no continued comments or block comments. Metadata and documentation in the directory are outside the program.
 
 **S03 · Resolution.** Require complete parsing, name resolution and Go type checking for the entire package. Every function needs a body. Parentheses for grouping are transparent. An explicit empty statement is not in the grammar.
 
@@ -83,7 +83,17 @@ statement = block | var x D | var x T = r | x := r
 
 **S18 · Invalidation.** Check operands and destinations before changing variables. Rebinding an index or a base kills every fact mentioning it, including on receive, increment, append or function return. Writing an element, field, pointed-to value or map entry preserves facts. Scope exit removes local names. After a return, check any remaining text without bounds facts.
 
-**S19 · Positive evidence.** Accept only a complete derivation for the exact current package. A known violation is a rejection. Missing proof evidence, unsupported targets, checker failures, conflicting snapshots, timeout and replay failures block approval. The consumer must check the exit status.
+**S19 · Positive evidence and formal front-end validation.** Accept only a complete derivation for the exact current module snapshot and boundary manifest. Independently of `internal/check`, a purely syntactic serializer exports the Go-subset AST to Lean, where `Golemm.Frontend.translation_valid` proves that the AST passes front-end checking and lowers to the exact function plans, call table and external boundary calls emitted by the Go analyzer. A known violation is a rejection. Missing proof evidence, unsupported targets, checker or front-end mismatches, conflicting snapshots, timeout and replay failures block approval. The consumer must check the exit status.
+
+## Trust boundaries
+
+**S20 · External call contracts.** External packages (Go standard library and third-party modules) are trusted dependencies whose implementations are not analyzed by golemm. Cross-package reads or writes of external package variables are rejected. External constants of base types (`B`) are allowed. Every call to an external package function must satisfy a boundary contract:
+
+- **Implicit pure-data contract.** A synchronous call to an external function whose signature uses only pure data types (`D`, including variadic `...D` or `...any` when every supplied argument has type `D`) and returns nothing or a single `D` value is automatically admitted without a manifest entry.
+- **Explicit manifest contracts (`golemm.boundaries.json` or `-boundaries`).** Calls passing mutable handles (`H`), channels (`C`), receiving a handle or channel result (`fresh_handle`, `fresh_channel`), or launched via `go` require an explicit contract entry for `package` and `symbol`.
+- **Borrowing mutable handles (`borrow`).** Passing a pointer, slice or map across the boundary requires an explicit `borrow` parameter mode, guaranteeing that the external function neither retains the handle after returning nor shares it with another goroutine. Distinct mutable handles must not be passed in ways that break confinement, and `any` parameters still reject handles unless explicitly contracted.
+- **Spawning external calls (`allow_spawn`).** Launching an external function with `go` requires `allow_spawn: true` in its contract and still forbids private handles (`H`) in arguments—only pure data (`D`) and channels (`C`) may cross a goroutine launch boundary, matching S14.
+- **Certificate recording.** Every trusted external package (with module path and version when resolved from a module), every active boundary contract, its manifest SHA-256 and every external call site are recorded deterministically in the JSON certificate.
 
 ## Common boundary cases
 
@@ -96,5 +106,10 @@ statement = block | var x D | var x T = r | x := r
 | `s[i]` after `s = append(s, v)` inside a guard | S15 after S18 kills the pair |
 | `var p *int` immediately followed by an assignment | Rejected at the declaration |
 | `if i >= 0 && i < len(s)` followed by indexing | S15 because S16 recognizes only the canonical spelling |
+| `strings.ToUpper(s)` or `fmt.Println(x)` with `x` of type `D` | Accepted (implicit pure-data S20 contract) |
+| `external.Process(buf)` on `[]uint8` without `golemm.boundaries.json` | S20 |
+| `external.Process(buf)` with explicit `borrow` contract | Accepted and recorded in certificate |
+| `go external.Process(buf)` even with `allow_spawn: true` | S20 (private handle cannot cross `go`) |
+| `import "unsafe"` or reading `os.Args` | S02 / S20 |
 
 The [regression cases](../internal/check/check_test.go) and [running example](../examples/pipeline/main.go) are useful when changing a rule.

@@ -1,71 +1,85 @@
-// Package check validates the closed Go subset and records its memory operations.
+// Package check validates the Go subset and trust boundaries and records memory operations.
 package check
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"go/ast"
 	"go/constant"
-	"go/parser"
 	"go/token"
 	"go/types"
-	"os"
-	"path/filepath"
 	"regexp"
-	"runtime"
-	"strings"
+
+	"github.com/myrk-kale/golemm/internal/loader"
 )
 
-const Profile = "golemm/0.1"
+const Profile = "golemm/0.2"
 
-type Source struct {
-	Name   string
-	SHA256 string
-}
+type Source = loader.Source
+type Dependency = loader.Dependency
+type Boundary = loader.Boundary
+type Options = loader.Options
+type Diagnostic = loader.Diagnostic
 
 type Evidence struct {
-	Profile   string
-	Target    string
-	Toolchain string
-	Sources   []Source
-	Functions []Function
-	Calls     []Call
+	Profile            string
+	Target             string
+	Toolchain          string
+	BoundaryFileSHA256 string `json:",omitempty"`
+	Sources            []Source
+	Dependencies       []Dependency `json:",omitempty"`
+	Boundaries         []Boundary   `json:",omitempty"`
+	Functions          []Function
+	Calls              []Call
+	ExternalCalls      []ExternalCall `json:",omitempty"`
 }
-
-type Diagnostic struct {
-	Position string
-	Rule     string
-	Reason   string
-}
-
-func (d Diagnostic) Error() string { return fmt.Sprintf("%s: %s: %s", d.Position, d.Rule, d.Reason) }
 
 var (
-	fileName   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*\.go$`)
 	identifier = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
 	decimal    = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
-	toolchain  = regexp.MustCompile(`^go1\.26(\.[0-9]+)?$`)
 )
 
 type checker struct {
-	fs      *token.FileSet
-	info    *types.Info
-	pkg     *types.Package
-	sizes   types.Sizes
-	result  Evidence
-	facts   map[pair]bool
-	locked  map[types.Object]bool
-	block   *block
-	visited map[ast.Node]bool
+	prog           *loader.Program
+	fs             *token.FileSet
+	info           *types.Info
+	pkg            *types.Package
+	pkgPath        string
+	sizes          types.Sizes
+	result         Evidence
+	facts          map[pair]bool
+	locked         map[types.Object]bool
+	block          *block
+	visited        map[ast.Node]bool
+	usedBoundaries map[loader.BoundaryKey]loader.Boundary
 }
 
 func (c *checker) reject(n ast.Node, rule, reason string) {
-	panic(Diagnostic{c.fs.PositionFor(n.Pos(), false).String(), rule, reason})
+	panic(Diagnostic{Position: c.fs.PositionFor(n.Pos(), false).String(), Rule: rule, Reason: reason})
+}
+
+func (c *checker) isInternalPkg(pkg *types.Package) bool {
+	if pkg == nil {
+		return false
+	}
+	_, ok := c.prog.InternalByPkg[pkg]
+	return ok
+}
+
+func Analyze(dir, target string) (Evidence, error) {
+	return AnalyzeWithOptions(dir, target, Options{})
+}
+
+func AnalyzeWithOptions(dir, target string, opts Options) (Evidence, error) {
+	prog, err := loader.Load(dir, target, opts)
+	if err != nil {
+		return Evidence{}, err
+	}
+	return AnalyzeProgram(prog)
 }
 
 // Only expected policy violations are converted to rejections. Every other
 // panic propagates to the command boundary as an inconclusive analysis.
-func Analyze(dir, target string) (out Evidence, err error) {
+func AnalyzeProgram(prog *loader.Program) (out Evidence, err error) {
 	defer func() {
 		if v := recover(); v != nil {
 			if d, ok := v.(Diagnostic); ok {
@@ -76,117 +90,73 @@ func Analyze(dir, target string) (out Evidence, err error) {
 			panic(v)
 		}
 	}()
-	if !toolchain.MatchString(runtime.Version()) {
-		return out, fmt.Errorf("S01: build golemm with Go 1.26.x (got %s)", runtime.Version())
+	c := checker{
+		prog:           prog,
+		fs:             prog.FileSet,
+		sizes:          prog.Sizes,
+		locked:         make(map[types.Object]bool),
+		usedBoundaries: make(map[loader.BoundaryKey]loader.Boundary),
+		result: Evidence{
+			Profile:            Profile,
+			Target:             prog.Target,
+			Toolchain:          prog.Toolchain,
+			BoundaryFileSHA256: prog.BoundaryFileSHA256,
+			Sources:            append([]Source(nil), prog.Sources...),
+			Dependencies:       append([]Dependency(nil), prog.Dependencies...),
+		},
 	}
-	switch target {
-	case "linux/amd64", "linux/arm64", "darwin/arm64":
-	default:
-		return out, fmt.Errorf("S01: unsupported target %q", target)
-	}
-	_, arch, _ := strings.Cut(target, "/")
-	c := checker{visited: make(map[ast.Node]bool), fs: token.NewFileSet(), sizes: types.SizesFor("gc", arch),
-		result: Evidence{Profile: Profile, Target: target, Toolchain: runtime.Version()},
-		locked: make(map[types.Object]bool), info: &types.Info{
-			Types: make(map[ast.Expr]types.TypeAndValue), Defs: make(map[*ast.Ident]types.Object),
-			Uses: make(map[*ast.Ident]types.Object), Selections: make(map[*ast.SelectorExpr]*types.Selection),
-		}}
-	files, err := c.read(dir)
-	if err != nil {
-		return out, err
-	}
-	config := types.Config{GoVersion: "go1.26", Sizes: c.sizes}
-	c.pkg, err = config.Check("main", c.fs, files, c.info)
-	if err != nil {
-		return out, Diagnostic{dir, "S03", err.Error()}
-	}
-	if _, ok := c.pkg.Scope().Lookup("main").(*types.Func); !ok {
-		return out, Diagnostic{dir, "S02", "missing func main()"}
-	}
-	// Validate data layouts before building any proof term that expands a struct.
-	for _, f := range files {
-		for _, d := range f.Decls {
-			if _, ok := d.(*ast.GenDecl); ok {
-				c.decl(d)
-			}
-		}
-	}
-	for _, f := range files {
-		for _, d := range f.Decls {
-			if _, ok := d.(*ast.GenDecl); !ok {
-				c.decl(d)
-			}
-		}
-		c.coverage(f)
-	}
-	return c.result, nil
-}
 
-func (c *checker) read(dir string) ([]*ast.File, error) {
-	root, err := os.Lstat(dir)
-	if err != nil {
-		return nil, err
-	}
-	if !root.IsDir() {
-		return nil, Diagnostic{dir, "S02", "expected a directory without symlink indirection"}
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	var files []*ast.File
-	for _, e := range entries {
-		name := e.Name()
-		if e.Type()&os.ModeSymlink != 0 {
-			return nil, Diagnostic{name, "S02", "symbolic link in package"}
-		}
-		if e.IsDir() {
-			continue
-		}
-		switch strings.ToLower(filepath.Ext(name)) {
-		case ".go":
-		case ".s", ".sx", ".o", ".a", ".syso", ".c", ".cc", ".cxx", ".cpp", ".h", ".hpp", ".hh", ".hxx", ".f", ".for", ".f90", ".m", ".swig", ".swigcxx":
-			return nil, Diagnostic{name, "S02", "foreign code or object file"}
-		default:
-			continue
-		}
-		if !fileName.MatchString(name) || !e.Type().IsRegular() {
-			return nil, Diagnostic{name, "S02", "expected a regular source named [A-Za-z][A-Za-z0-9]*.go"}
-		}
-		path := filepath.Join(dir, name)
-		info, err := os.Lstat(path)
-		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() {
-			return nil, Diagnostic{name, "S02", "source is not regular"}
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return nil, err
-		}
-		c.result.Sources = append(c.result.Sources, Source{name, fmt.Sprintf("%x", sha256.Sum256(data))})
-		f, err := parser.ParseFile(c.fs, name, data, parser.ParseComments|parser.SkipObjectResolution|parser.AllErrors)
-		if err != nil {
-			return nil, Diagnostic{name, "S03", err.Error()}
-		}
-		if f.Name.Name != "main" || len(f.Imports) != 0 {
-			c.reject(f, "S02", "only package main without imports is supported")
-		}
-		for _, group := range f.Comments {
-			for _, cm := range group.List {
-				s := cm.Text
-				if s != "//" && (!strings.HasPrefix(s, "// ") || strings.HasPrefix(strings.TrimSpace(s[2:]), "+build") || strings.HasSuffix(strings.TrimSpace(s), "\\")) {
-					c.reject(cm, "S02", "only ordinary // comments with a space are allowed")
+	// Pass 1: validate all package-level type and const declarations across internal packages
+	// before building proof terms that expand structs.
+	for _, p := range prog.Packages {
+		c.pkg = p.Types
+		c.pkgPath = p.ImportPath
+		c.info = p.Info
+		c.visited = make(map[ast.Node]bool)
+		for _, f := range p.Files {
+			for _, d := range f.Decls {
+				if _, ok := d.(*ast.GenDecl); ok {
+					c.decl(d)
 				}
 			}
 		}
-		files = append(files, f)
 	}
-	if len(files) == 0 {
-		return nil, Diagnostic{dir, "S02", "no Go sources"}
+
+	// Pass 2: validate all function bodies and run independent AST coverage per package.
+	for _, p := range prog.Packages {
+		c.pkg = p.Types
+		c.pkgPath = p.ImportPath
+		c.info = p.Info
+		c.visited = make(map[ast.Node]bool)
+		// Mark GenDecl selector expressions (such as imported type names or consts) visited.
+		for _, f := range p.Files {
+			for _, d := range f.Decls {
+				if _, ok := d.(*ast.GenDecl); ok {
+					c.markGenDeclVisited(d.(*ast.GenDecl))
+				}
+			}
+		}
+		for _, f := range p.Files {
+			for _, d := range f.Decls {
+				if _, ok := d.(*ast.GenDecl); !ok {
+					c.decl(d)
+				}
+			}
+			c.coverage(f)
+		}
 	}
-	return files, nil
+
+	c.finalizeBoundaries()
+	return c.result, nil
+}
+
+func (c *checker) markGenDeclVisited(g *ast.GenDecl) {
+	ast.Inspect(g, func(n ast.Node) bool {
+		if n != nil {
+			c.visited[n] = true
+		}
+		return true
+	})
 }
 
 func (c *checker) name(id *ast.Ident) {
@@ -206,6 +176,10 @@ func un(e ast.Expr) ast.Expr { return ast.Unparen(e) }
 func (c *checker) decl(d ast.Decl) {
 	switch n := d.(type) {
 	case *ast.GenDecl:
+		if n.Tok == token.IMPORT {
+			// Imports are validated in loader.Load (no unsafe/C, no blank/dot imports).
+			return
+		}
 		if len(n.Specs) != 1 || n.Lparen.IsValid() {
 			c.reject(n, "S07", "one declaration per statement")
 		}
@@ -262,7 +236,12 @@ func (c *checker) decl(d ast.Decl) {
 			c.typeExpr(r.List[0].Type, anyType)
 		}
 		c.stmts(n.Body)
-		c.result.Functions = append(c.result.Functions, Function{Name: n.Name.Name, Plan: b.plan(), Signature: signature(c.info.Defs[n.Name].(*types.Func))})
+		c.result.Functions = append(c.result.Functions, Function{
+			Package:   c.pkgPath,
+			Name:      n.Name.Name,
+			Plan:      b.plan(),
+			Signature: signature(c.info.Defs[n.Name].(*types.Func)),
+		})
 	default:
 		c.reject(d, "S03", "unsupported declaration")
 	}
@@ -277,12 +256,12 @@ const (
 )
 
 func basic(t types.Type) bool {
-	b, ok := t.(*types.Basic)
+	b, ok := types.Unalias(t).(*types.Basic)
 	return ok && b.Kind() >= types.Bool && b.Kind() <= types.Uint64 || ok && b.Kind() == types.String
 }
 
 func handle(t types.Type) bool {
-	switch t.(type) {
+	switch types.Unalias(t).(type) {
 	case *types.Slice, *types.Map, *types.Pointer, *types.Chan:
 		return true
 	}
@@ -311,8 +290,17 @@ func (c *checker) typeExpr(e ast.Expr, cat category) {
 	switch n := un(e).(type) {
 	case *ast.Ident:
 		obj, ok := c.info.Uses[n].(*types.TypeName)
-		if ok && !obj.IsAlias() && (basic(t) || cat >= data && obj.Pkg() == c.pkg) {
+		if ok && !obj.IsAlias() && (basic(t) || cat >= data && c.isInternalPkg(obj.Pkg())) {
 			return
+		}
+	case *ast.SelectorExpr:
+		c.visited[n] = true
+		if pkgID, ok := un(n.X).(*ast.Ident); ok {
+			if _, ok := c.info.Uses[pkgID].(*types.PkgName); ok {
+				if obj, ok := c.info.Uses[n.Sel].(*types.TypeName); ok && !obj.IsAlias() && cat >= data && c.isInternalPkg(obj.Pkg()) {
+					return
+				}
+			}
 		}
 	case *ast.ArrayType:
 		if n.Len != nil && cat >= data {
@@ -341,5 +329,5 @@ func (c *checker) typeExpr(e ast.Expr, cat category) {
 			return
 		}
 	}
-	c.reject(e, "S05", "type is outside the permitted data or handle grammar")
+	c.reject(e, "S05", fmt.Sprintf("type %s is outside the permitted data or handle grammar", t))
 }

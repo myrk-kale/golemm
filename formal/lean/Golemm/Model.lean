@@ -50,7 +50,7 @@ structure Use where
   path : Path
   target : DataTy
   write : Bool
-  deriving Repr
+  deriving DecidableEq, Repr
 
 inductive Op where
   | fresh (k : Reg)
@@ -65,7 +65,7 @@ inductive Op where
   | grow (src dst : Reg)
   | collect (o : Nat)
   | skip
-  deriving Repr
+  deriving DecidableEq, Repr
 
 structure Flow where
   active : Reg → Prop

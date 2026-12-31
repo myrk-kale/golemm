@@ -1,4 +1,5 @@
-// Command golemm checks a closed Go package and replays its safety obligations.
+// Command golemm checks Go application packages under formally verified
+// front-end translation and trust-boundary rules, replaying safety obligations in Lean.
 package main
 
 import (
@@ -16,16 +17,20 @@ import (
 
 	"github.com/myrk-kale/golemm/formal/lean"
 	"github.com/myrk-kale/golemm/internal/check"
+	"github.com/myrk-kale/golemm/internal/frontend"
+	"github.com/myrk-kale/golemm/internal/loader"
 )
 
-const usage = `golemm — static verification for a closed subset of Go
+const usage = `golemm — static verification for a safe subset of Go with trust boundaries
 
-  golemm check  [-target os/arch] [-o report.json] DIRECTORY
-  golemm verify [-target os/arch] -cert report.json DIRECTORY
+  golemm check  [-target os/arch] [-boundaries file.json] [-o report.json] DIRECTORY
+  golemm verify [-target os/arch] [-boundaries file.json] -cert report.json DIRECTORY
   golemm version
 
 check writes a certificate to stdout by default. verify regenerates the
-certificate from source before replay. Both require Lean 4.14.0.
+certificate and independent front-end AST from source before Lean replay.
+If golemm.boundaries.json exists in DIRECTORY, it is loaded automatically
+unless -boundaries is provided. Both commands require Lean 4.14.0.
 Exit status: 0 accepted, 1 outside subset, 2 usage or inconclusive.
 `
 
@@ -59,6 +64,7 @@ func run(args []string, out, diag io.Writer) (status int) {
 	flags.SetOutput(diag)
 	flags.Usage = func() { fmt.Fprint(diag, usage) }
 	target := flags.String("target", runtime.GOOS+"/"+runtime.GOARCH, "target os/arch")
+	boundaries := flags.String("boundaries", "", "explicit trust-boundary contracts JSON file")
 	var dest string
 	if verify {
 		flags.StringVar(&dest, "cert", "", "certificate to verify")
@@ -75,7 +81,7 @@ func run(args []string, out, diag io.Writer) (status int) {
 		flags.Usage()
 		return 2
 	}
-	if err := analyze(flags.Arg(0), *target, dest, verify, out, diag); err != nil {
+	if err := analyze(flags.Arg(0), *target, *boundaries, dest, verify, out, diag); err != nil {
 		var violation check.Diagnostic
 		if errors.As(err, &violation) {
 			fmt.Fprintln(diag, err)
@@ -89,21 +95,43 @@ func run(args []string, out, diag io.Writer) (status int) {
 
 type certificate struct {
 	check.Evidence
-	Lean         string
-	TheorySHA256 string
+	FrontendSHA256 string
+	Lean           string
+	TheorySHA256   string
 }
 
-func encode(e check.Evidence) ([]byte, error) {
-	data, err := json.MarshalIndent(certificate{e, lean.Version, lean.TheoryID()}, "", "  ")
+func encode(e check.Evidence, frontendSHA string) ([]byte, error) {
+	data, err := json.MarshalIndent(certificate{
+		Evidence:       e,
+		FrontendSHA256: frontendSHA,
+		Lean:           lean.Version,
+		TheorySHA256:   lean.TheoryID(),
+	}, "", "  ")
 	return append(data, '\n'), err
 }
 
-func analyze(dir, target, dest string, verify bool, out, diag io.Writer) error {
-	e, err := check.Analyze(dir, target)
+func snapshot(dir, target, boundaries string) (check.Evidence, frontend.Artifact, error) {
+	prog, err := loader.Load(dir, target, loader.Options{BoundaryFile: boundaries})
+	if err != nil {
+		return check.Evidence{}, frontend.Artifact{}, err
+	}
+	e, err := check.AnalyzeProgram(prog)
+	if err != nil {
+		return check.Evidence{}, frontend.Artifact{}, err
+	}
+	fe, err := frontend.Build(prog)
+	if err != nil {
+		return check.Evidence{}, frontend.Artifact{}, err
+	}
+	return e, fe, nil
+}
+
+func analyze(dir, target, boundaries, dest string, verify bool, out, diag io.Writer) error {
+	e, fe, err := snapshot(dir, target, boundaries)
 	if err != nil {
 		return err
 	}
-	data, err := encode(e)
+	data, err := encode(e, fe.SHA256)
 	if err != nil {
 		return err
 	}
@@ -130,15 +158,15 @@ func analyze(dir, target, dest string, verify bool, out, diag io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := lean.Replay(ctx, e); err != nil {
+	if err := lean.Replay(ctx, e, fe); err != nil {
 		return err
 	}
 	// Never publish a positive answer for files changed during proof checking.
-	again, err := check.Analyze(dir, target)
+	again, feAgain, err := snapshot(dir, target, boundaries)
 	if err != nil {
 		return fmt.Errorf("source changed during analysis: %v", err)
 	}
-	now, err := encode(again)
+	now, err := encode(again, feAgain.SHA256)
 	if err != nil {
 		return err
 	}
@@ -164,6 +192,12 @@ func analyze(dir, target, dest string, verify bool, out, diag io.Writer) error {
 			}
 		}
 	}
-	_, err = fmt.Fprintf(diag, "ACCEPTED %s %s: %d source(s), %d function proof(s)\n", check.Profile, target, len(e.Sources), len(e.Functions))
+	if len(e.Dependencies) > 0 {
+		_, err = fmt.Fprintf(diag, "ACCEPTED %s %s: %d source(s), %d function proof(s), %d trusted dep(s)\n",
+			check.Profile, target, len(e.Sources), len(e.Functions), len(e.Dependencies))
+	} else {
+		_, err = fmt.Fprintf(diag, "ACCEPTED %s %s: %d source(s), %d function proof(s)\n",
+			check.Profile, target, len(e.Sources), len(e.Functions))
+	}
 	return err
 }

@@ -164,6 +164,7 @@ inductive Plan where
   | seq (a b : Plan)
   | choice (a b : Plan)
   | loop (a : Plan)
+  deriving DecidableEq, Repr
 
 def Plan.access (x : Reg) (m : Mode) (path : Path) (write : Bool) : Plan :=
   .atom (.use ⟨x,m,path,(selectField x.ty.elem path).getD (.atom 0),write⟩)
@@ -239,12 +240,13 @@ structure Signature where
   name : Nat
   args : List Nat
   returns : Bool
-  deriving DecidableEq
+  deriving DecidableEq, Repr
 
 structure Site where
   callee : Signature
   actual : List Nat
   spawn : Bool
+  deriving DecidableEq, Repr
 
 -- Roles: 0 is data, 1 private, 2 channel. Check the complete list,
 -- including edges into functions that are unreachable from main.
