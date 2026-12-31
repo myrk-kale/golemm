@@ -38,7 +38,8 @@ func main() {
     p := new(int)
     *p = 7
     go square(*p, out)
-    *p = <-out
+    result := <-out
+    *p = result
 }
 ~~~
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -66,7 +67,11 @@ func TestCertificateRoundtrip(t *testing.T) {
 	put(src, append(pipeline, '\n'))
 	command(t, 2, "verify", "-cert", cert, dir)
 	put(src, pipeline)
-	command(t, 2, "verify", "-target", "linux/arm64", "-cert", cert, dir)
+	different := "linux/arm64"
+	if runtime.GOOS == "linux" && runtime.GOARCH == "arm64" {
+		different = "linux/amd64"
+	}
+	command(t, 2, "verify", "-target", different, "-cert", cert, dir)
 	put(filepath.Join(dir, "extra.go"), []byte("package main;func other(){}"))
 	command(t, 2, "verify", "-cert", cert, dir)
 	put(src, []byte("package main;func main(){s:=make([]int,0);s[0]=1}"))
@@ -105,4 +110,32 @@ func TestStructuredReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	command(t, 0, "check", "-target", "linux/amd64", dir)
+}
+
+func TestReadmeExamples(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires Lean")
+	}
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := strings.Split(string(readme), "~~~go\n")
+	if len(blocks) != 3 {
+		t.Fatal("update the README acceptance cases")
+	}
+	for i, want := range []int{1, 0} {
+		src, _, found := strings.Cut(blocks[i+1], "~~~")
+		if !found {
+			t.Fatal("unterminated Go example")
+		}
+		if i == 0 {
+			src = "package main\n" + src + "\nfunc main(){}\n"
+		}
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0600); err != nil {
+			t.Fatal(err)
+		}
+		command(t, want, "check", dir)
+	}
 }
