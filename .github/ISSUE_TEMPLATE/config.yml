@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Incorrect acceptance or security report
+    url: https://github.com/myrk-kale/golemm/security/advisories/new
+    about: Report false acceptances and proof bypasses privately.

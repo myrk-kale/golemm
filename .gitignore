@@ -32,3 +32,8 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+/golemm
+*.olean
+.DS_Store
+*.golemm.json
