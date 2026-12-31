@@ -4,6 +4,8 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+
+	"github.com/myrk-kale/golemm/internal/loader"
 )
 
 type Role int
@@ -12,14 +14,41 @@ const (
 	Value Role = iota
 	Private
 	Channel
+	Callback
 )
 
-func role(t types.Type) Role {
-	t = types.Unalias(t)
-	if _, ok := t.(*types.Chan); ok {
+func isErrorType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	return types.Identical(types.Unalias(t), types.Universe.Lookup("error").Type())
+}
+
+func roleOf(prog *loader.Program, t types.Type) Role {
+	if t == nil {
+		return Value
+	}
+	if isErrorType(t) {
+		return Value
+	}
+	if ot, _, ok := prog.MatchOpaqueType(t); ok {
+		switch ot.Mode {
+		case loader.OpaqueValue:
+			return Value
+		case loader.OpaqueConfined:
+			return Private
+		case loader.OpaqueShared:
+			return Channel
+		}
+	}
+	u := types.Unalias(t)
+	if _, ok := u.(*types.Chan); ok {
 		return Channel
 	}
-	if handle(t) {
+	if _, ok := u.(*types.Signature); ok {
+		return Callback
+	}
+	if isHandle(prog, u) {
 		return Private
 	}
 	return Value
@@ -31,11 +60,14 @@ type Signature struct {
 	Returns    bool
 }
 
-func signature(fn *types.Func) Signature {
+func signatureOf(prog *loader.Program, fn *types.Func) Signature {
 	sig := fn.Type().(*types.Signature)
 	result := Signature{ID: int(fn.Pos()), Returns: sig.Results().Len() != 0}
+	if sig.Recv() != nil {
+		result.Parameters = append(result.Parameters, roleOf(prog, sig.Recv().Type()))
+	}
 	for i := 0; i < sig.Params().Len(); i++ {
-		result.Parameters = append(result.Parameters, role(sig.Params().At(i).Type()))
+		result.Parameters = append(result.Parameters, roleOf(prog, sig.Params().At(i).Type()))
 	}
 	return result
 }

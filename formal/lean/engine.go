@@ -56,11 +56,12 @@ func signature(s check.Signature) string {
 }
 
 func extSite(x check.ExternalCall) string {
-	ret := "none"
-	if x.ReturnRole != nil {
-		ret = fmt.Sprintf("(some %d)", int(*x.ReturnRole))
+	cbs := make([]string, len(x.Callbacks))
+	for i, cb := range x.Callbacks {
+		cbs[i] = signature(cb)
 	}
-	return fmt.Sprintf("⟨%d,%s,%s,%t⟩", x.BoundaryID, roles(x.Arguments), ret, x.Spawn)
+	return fmt.Sprintf("⟨%d,%s,%s,[%s],%t⟩",
+		x.BoundaryID, roles(x.Arguments), roles(x.ReturnRoles), strings.Join(cbs, ","), x.Spawn)
 }
 
 // Only pass evidence and AST rebuilt from the package, never deserialized plans.
@@ -88,8 +89,8 @@ func program(e check.Evidence, fe frontend.Artifact) string {
 	b.WriteString(`theorem verified0 :
     (∀ pl ∈ expectedPlans, Golemm.Replay.Safe pl) ∧
     Golemm.Replay.Closed (progSigs frontendProg) expectedCalls ∧
-    BoundarySafe frontendProg.boundaries expectedExts ∧
-    expectedPlans = frontendProg.funcs.map lowerFunc ∧
+    BoundarySafe (progSigs frontendProg) frontendProg.boundaries expectedExts ∧
+    expectedPlans = frontendProg.funcs.map (lowerFunc frontendProg.boundaries) ∧
     expectedCalls = lowerCalls frontendProg ∧
     expectedExts = lowerExtCalls frontendProg :=
   translation_valid frontendProg expectedPlans expectedCalls expectedExts (by decide)

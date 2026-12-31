@@ -12,11 +12,12 @@ import (
 	"github.com/myrk-kale/golemm/internal/loader"
 )
 
-const Profile = "golemm/0.2"
+const Profile = "golemm/0.3"
 
 type Source = loader.Source
 type Dependency = loader.Dependency
 type Boundary = loader.Boundary
+type OpaqueType = loader.OpaqueType
 type Options = loader.Options
 type Diagnostic = loader.Diagnostic
 
@@ -27,6 +28,7 @@ type Evidence struct {
 	BoundaryFileSHA256 string `json:",omitempty"`
 	Sources            []Source
 	Dependencies       []Dependency `json:",omitempty"`
+	OpaqueTypes        []OpaqueType `json:",omitempty"`
 	Boundaries         []Boundary   `json:",omitempty"`
 	Functions          []Function
 	Calls              []Call
@@ -35,8 +37,12 @@ type Evidence struct {
 
 var (
 	identifier = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
-	decimal    = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
 )
+
+type pendingEntry struct {
+	err    types.Object
+	handle types.Object
+}
 
 type checker struct {
 	prog           *loader.Program
@@ -47,10 +53,15 @@ type checker struct {
 	sizes          types.Sizes
 	result         Evidence
 	facts          map[pair]bool
+	nonNilErrs     map[types.Object]bool
+	currentSig     *types.Signature
+	pending        []pendingEntry
+	inLoop         bool
 	locked         map[types.Object]bool
 	block          *block
 	visited        map[ast.Node]bool
 	usedBoundaries map[loader.BoundaryKey]loader.Boundary
+	usedOpaques    map[loader.OpaqueKey]loader.OpaqueType
 }
 
 func (c *checker) reject(n ast.Node, rule, reason string) {
@@ -96,6 +107,7 @@ func AnalyzeProgram(prog *loader.Program) (out Evidence, err error) {
 		sizes:          prog.Sizes,
 		locked:         make(map[types.Object]bool),
 		usedBoundaries: make(map[loader.BoundaryKey]loader.Boundary),
+		usedOpaques:    make(map[loader.OpaqueKey]loader.OpaqueType),
 		result: Evidence{
 			Profile:            Profile,
 			Target:             prog.Target,
@@ -122,17 +134,16 @@ func AnalyzeProgram(prog *loader.Program) (out Evidence, err error) {
 		}
 	}
 
-	// Pass 2: validate all function bodies and run independent AST coverage per package.
+	// Pass 2: validate all function and method bodies and run independent AST coverage per package.
 	for _, p := range prog.Packages {
 		c.pkg = p.Types
 		c.pkgPath = p.ImportPath
 		c.info = p.Info
 		c.visited = make(map[ast.Node]bool)
-		// Mark GenDecl selector expressions (such as imported type names or consts) visited.
 		for _, f := range p.Files {
 			for _, d := range f.Decls {
-				if _, ok := d.(*ast.GenDecl); ok {
-					c.markGenDeclVisited(d.(*ast.GenDecl))
+				if g, ok := d.(*ast.GenDecl); ok {
+					c.markGenDeclVisited(g)
 				}
 			}
 		}
@@ -177,74 +188,134 @@ func (c *checker) decl(d ast.Decl) {
 	switch n := d.(type) {
 	case *ast.GenDecl:
 		if n.Tok == token.IMPORT {
-			// Imports are validated in loader.Load (no unsafe/C, no blank/dot imports).
 			return
 		}
-		if len(n.Specs) != 1 || n.Lparen.IsValid() {
-			c.reject(n, "S07", "one declaration per statement")
+		if n.Tok != token.TYPE && n.Tok != token.CONST {
+			c.reject(n, "S02", "package variables are forbidden")
 		}
-		switch z := n.Specs[0].(type) {
-		case *ast.TypeSpec:
-			c.name(z.Name)
-			st, ok := un(z.Type).(*ast.StructType)
-			if !ok || z.Assign.IsValid() || z.TypeParams != nil || len(st.Fields.List) == 0 {
-				c.reject(z, "S05", "only nonempty, named data structs are allowed")
-			}
-			for _, a := range st.Fields.List {
-				if len(a.Names) != 1 || a.Tag != nil {
-					c.reject(a, "S05", "expected one explicit field without tags")
+		for _, spec := range n.Specs {
+			switch z := spec.(type) {
+			case *ast.TypeSpec:
+				c.name(z.Name)
+				if z.Assign.IsValid() || z.TypeParams != nil {
+					c.reject(z, "S05", "type aliases and generic types are outside the subset")
 				}
-				c.name(a.Names[0])
-				c.typeExpr(a.Type, data)
+				switch underlying := un(z.Type).(type) {
+				case *ast.StructType:
+					if len(underlying.Fields.List) == 0 {
+						c.reject(z, "S05", "only nonempty, named data structs are allowed")
+					}
+					for _, a := range underlying.Fields.List {
+						if len(a.Names) == 0 {
+							c.reject(a, "S05", "embedded struct fields are outside the subset")
+						}
+						for _, fname := range a.Names {
+							c.name(fname)
+						}
+						c.typeExpr(a.Type, data)
+					}
+				default:
+					if !basic(c.info.TypeOf(z.Type)) {
+						c.reject(z, "S05", "only named data structs or defined basic types are allowed")
+					}
+					c.typeExpr(z.Type, base)
+				}
+				if c.sizes.Sizeof(c.info.Defs[z.Name].Type()) <= 0 {
+					c.reject(z, "S05", "unrepresentable type size")
+				}
+			case *ast.ValueSpec:
+				if len(z.Names) == 0 {
+					c.reject(z, "S07", "expected const name")
+				}
+				if z.Type != nil {
+					c.typeExpr(z.Type, base)
+				}
+				for _, id := range z.Names {
+					c.name(id)
+					if !c.isMapKeyType(c.info.Defs[id].Type()) && !isUntypedBasic(c.info.Defs[id].Type()) {
+						c.reject(id, "S05", "constant must have a base data type")
+					}
+				}
+				for _, val := range z.Values {
+					c.expr(val)
+				}
+			default:
+				c.reject(n, "S02", "unexpected package declaration")
 			}
-			if c.sizes.Sizeof(c.info.Defs[z.Name].Type()) <= 0 {
-				c.reject(z, "S05", "unrepresentable struct size")
-			}
-		case *ast.ValueSpec:
-			if n.Tok != token.CONST {
-				c.reject(n, "S02", "package variables are forbidden")
-			}
-			if len(z.Names) != 1 || z.Type == nil || len(z.Values) != 1 {
-				c.reject(n, "S07", "expected const name B = expression")
-			}
-			c.name(z.Names[0])
-			c.typeExpr(z.Type, base)
-			c.expr(z.Values[0])
-		default:
-			c.reject(n, "S02", "unexpected package declaration")
 		}
 	case *ast.FuncDecl:
-		if n.Recv != nil || n.Body == nil || n.Type.TypeParams != nil || n.Name.Name == "init" {
-			c.reject(n, "S07", "expected a non-generic function with a body, without init or a receiver")
+		if n.Body == nil || n.Type.TypeParams != nil || n.Name.Name == "init" {
+			c.reject(n, "S07", "expected a non-generic function or method with a body, without init")
 		}
-		c.name(n.Name)
+		if n.Recv == nil {
+			c.name(n.Name)
+		} else {
+			if !identifier.MatchString(n.Name.Name) {
+				c.reject(n.Name, "S04", "invalid method name")
+			}
+		}
 		var b block
 		c.block = &b
 		c.facts = make(map[pair]bool)
-		for _, a := range n.Type.Params.List {
-			if len(a.Names) != 1 {
-				c.reject(a, "S07", "one name per parameter")
+		c.nonNilErrs = make(map[types.Object]bool)
+		c.pending = nil
+		c.inLoop = false
+		fnName := n.Name.Name
+		if n.Recv != nil {
+			if len(n.Recv.List) != 1 || len(n.Recv.List[0].Names) != 1 {
+				c.reject(n.Recv, "S07", "method receiver requires one explicit variable name")
 			}
-			c.name(a.Names[0])
+			recvField := n.Recv.List[0]
+			recvID := recvField.Names[0]
+			c.name(recvID)
+			c.typeExpr(recvField.Type, anyType)
+			recvObj := c.info.Defs[recvID]
+			c.fresh(recvObj)
+			fnName = formatMethodName(recvObj.Type(), n.Name.Name)
+		}
+		for _, a := range n.Type.Params.List {
+			if len(a.Names) == 0 {
+				c.reject(a, "S07", "every parameter requires a name")
+			}
 			c.typeExpr(a.Type, anyType)
-			c.fresh(c.info.Defs[a.Names[0]])
+			for _, id := range a.Names {
+				c.name(id)
+				c.fresh(c.info.Defs[id])
+			}
 		}
 		if r := n.Type.Results; r != nil {
-			if len(r.List) != 1 || len(r.List[0].Names) != 0 {
-				c.reject(r, "S07", "expected a single unnamed result")
+			for _, field := range r.List {
+				if len(field.Names) != 0 {
+					c.reject(field, "S07", "named results are outside the subset")
+				}
+				c.typeExpr(field.Type, anyType)
 			}
-			c.typeExpr(r.List[0].Type, anyType)
 		}
+		fnObj := c.info.Defs[n.Name].(*types.Func)
+		c.currentSig = fnObj.Type().(*types.Signature)
 		c.stmts(n.Body)
 		c.result.Functions = append(c.result.Functions, Function{
 			Package:   c.pkgPath,
-			Name:      n.Name.Name,
+			Name:      fnName,
 			Plan:      b.plan(),
-			Signature: signature(c.info.Defs[n.Name].(*types.Func)),
+			Signature: signatureOf(c.prog, fnObj),
 		})
 	default:
 		c.reject(d, "S03", "unsupported declaration")
 	}
+}
+
+func formatMethodName(recvType types.Type, method string) string {
+	u := types.Unalias(recvType)
+	prefix := ""
+	if p, ok := u.(*types.Pointer); ok {
+		prefix = "*"
+		u = types.Unalias(p.Elem())
+	}
+	if n, ok := u.(*types.Named); ok {
+		return prefix + n.Obj().Name() + "." + method
+	}
+	return method
 }
 
 type category int
@@ -257,10 +328,83 @@ const (
 
 func basic(t types.Type) bool {
 	b, ok := types.Unalias(t).(*types.Basic)
-	return ok && b.Kind() >= types.Bool && b.Kind() <= types.Uint64 || ok && b.Kind() == types.String
+	if !ok {
+		return false
+	}
+	k := b.Kind()
+	return (k >= types.Bool && k <= types.Uint64) || k == types.Float32 || k == types.Float64 || k == types.String
 }
 
-func handle(t types.Type) bool {
+func isUntypedBasic(t types.Type) bool {
+	b, ok := types.Unalias(t).(*types.Basic)
+	if !ok {
+		return false
+	}
+	k := b.Kind()
+	return k == types.UntypedBool || k == types.UntypedInt || k == types.UntypedRune ||
+		k == types.UntypedFloat || k == types.UntypedString
+}
+
+func isFloatType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	b, ok := types.Unalias(t).Underlying().(*types.Basic)
+	if !ok {
+		return false
+	}
+	k := b.Kind()
+	return k == types.Float32 || k == types.Float64 || k == types.UntypedFloat
+}
+
+func isUnsignedType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	b, ok := types.Unalias(t).Underlying().(*types.Basic)
+	if !ok {
+		return false
+	}
+	k := b.Kind()
+	return k >= types.Uint && k <= types.Uint64
+}
+
+func isIntegerType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	b, ok := types.Unalias(t).Underlying().(*types.Basic)
+	if !ok {
+		return false
+	}
+	k := b.Kind()
+	return (k >= types.Int && k <= types.Uint64) || k == types.UntypedInt || k == types.UntypedRune
+}
+
+func (c *checker) isMapKeyType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if ot, _, ok := c.prog.MatchOpaqueType(t); ok {
+		return ot.Mode == loader.OpaqueValue
+	}
+	u := types.Unalias(t)
+	if basic(u) {
+		return true
+	}
+	if n, ok := u.(*types.Named); ok && c.isInternalPkg(n.Obj().Pkg()) && basic(n.Underlying()) {
+		return true
+	}
+	return false
+}
+
+func isHandle(prog *loader.Program, t types.Type) bool {
+	if t == nil || isErrorType(t) {
+		return false
+	}
+	if ot, _, ok := prog.MatchOpaqueType(t); ok {
+		return ot.Mode == loader.OpaqueConfined || ot.Mode == loader.OpaqueShared
+	}
 	switch types.Unalias(t).(type) {
 	case *types.Slice, *types.Map, *types.Pointer, *types.Chan:
 		return true
@@ -268,15 +412,20 @@ func handle(t types.Type) bool {
 	return false
 }
 
-func (c *checker) size(e ast.Expr, positive bool) {
-	lit, ok := un(e).(*ast.BasicLit)
-	if !ok || lit.Kind != token.INT || !decimal.MatchString(lit.Value) {
-		c.reject(e, "S05", "size must be a decimal literal")
-	}
+func (c *checker) handle(t types.Type) bool {
+	return isHandle(c.prog, t)
+}
+
+func (c *checker) size(e ast.Expr, positive bool) int64 {
 	v := c.info.Types[un(e)].Value
-	if v == nil || constant.Sign(v) < 0 || positive && constant.Sign(v) == 0 || constant.BitLen(v) > 31 {
+	if v == nil || v.Kind() != constant.Int {
+		c.reject(e, "S05", "size must be an integer constant")
+	}
+	n, exact := constant.Int64Val(v)
+	if !exact || n < 0 || (positive && n == 0) || constant.BitLen(v) > 31 {
 		c.reject(e, "S05", "size outside the allowed range")
 	}
+	return n
 }
 
 func (c *checker) typeExpr(e ast.Expr, cat category) {
@@ -284,21 +433,48 @@ func (c *checker) typeExpr(e ast.Expr, cat category) {
 	if t == nil {
 		c.reject(e, "S03", "unresolved type")
 	}
+	if isErrorType(t) {
+		if cat >= data {
+			return
+		}
+		c.reject(e, "S05", "error cannot be used as a map key or base constant")
+	}
+	if ot, key, ok := c.prog.MatchOpaqueType(t); ok {
+		c.markTypeVisited(e)
+		if ot.Mode == loader.OpaqueValue || cat == anyType {
+			c.usedOpaques[key] = ot
+			return
+		}
+		c.reject(e, "S05", fmt.Sprintf("opaque handle %s cannot be placed in a data field", t))
+	}
 	if c.sizes.Sizeof(t) <= 0 {
 		c.reject(e, "S05", "empty or unrepresentable type")
 	}
 	switch n := un(e).(type) {
 	case *ast.Ident:
 		obj, ok := c.info.Uses[n].(*types.TypeName)
-		if ok && !obj.IsAlias() && (basic(t) || cat >= data && c.isInternalPkg(obj.Pkg())) {
+		if !ok {
+			break
+		}
+		if obj.IsAlias() && obj.Name() != "byte" && obj.Name() != "rune" {
+			break
+		}
+		if basic(t) {
 			return
+		}
+		if c.isInternalPkg(obj.Pkg()) {
+			if cat >= data || basic(t.Underlying()) {
+				return
+			}
 		}
 	case *ast.SelectorExpr:
 		c.visited[n] = true
 		if pkgID, ok := un(n.X).(*ast.Ident); ok {
 			if _, ok := c.info.Uses[pkgID].(*types.PkgName); ok {
-				if obj, ok := c.info.Uses[n.Sel].(*types.TypeName); ok && !obj.IsAlias() && cat >= data && c.isInternalPkg(obj.Pkg()) {
-					return
+				if obj, ok := c.info.Uses[n.Sel].(*types.TypeName); ok && !obj.IsAlias() && c.isInternalPkg(obj.Pkg()) {
+					if cat >= data || basic(t.Underlying()) {
+						return
+					}
 				}
 			}
 		}
@@ -318,7 +494,7 @@ func (c *checker) typeExpr(e ast.Expr, cat category) {
 			return
 		}
 	case *ast.ChanType:
-		if n.Dir == ast.SEND|ast.RECV && cat == anyType {
+		if cat == anyType {
 			c.typeExpr(n.Value, data)
 			return
 		}
@@ -330,4 +506,13 @@ func (c *checker) typeExpr(e ast.Expr, cat category) {
 		}
 	}
 	c.reject(e, "S05", fmt.Sprintf("type %s is outside the permitted data or handle grammar", t))
+}
+
+func (c *checker) markTypeVisited(e ast.Expr) {
+	ast.Inspect(e, func(n ast.Node) bool {
+		if n != nil {
+			c.visited[n] = true
+		}
+		return true
+	})
 }
