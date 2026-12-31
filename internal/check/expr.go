@@ -33,12 +33,38 @@ func (c *checker) builtin(call *ast.CallExpr) string {
 
 func (c *checker) invoke(call *ast.CallExpr, spawn, result bool) {
 	c.visited[call] = true
-	id, ok := un(call.Fun).(*ast.Ident)
-	if !ok || call.Ellipsis.IsValid() {
+	if call.Ellipsis.IsValid() {
 		c.reject(call, "S12", "expected a direct call")
 	}
-	fn, ok := c.info.Uses[id].(*types.Func)
-	if !ok || fn.Pkg() != c.pkg {
+	var fn *types.Func
+	switch f := un(call.Fun).(type) {
+	case *ast.Ident:
+		var ok bool
+		fn, ok = c.info.Uses[f].(*types.Func)
+		if !ok {
+			c.reject(call, "S12", "only declared functions can be called here")
+		}
+	case *ast.SelectorExpr:
+		c.visited[f] = true
+		pkgID, ok := un(f.X).(*ast.Ident)
+		if !ok {
+			c.reject(call, "S12", "expected a direct call")
+		}
+		if _, ok := c.info.Uses[pkgID].(*types.PkgName); !ok {
+			c.reject(call, "S12", "methods and field calls are outside the subset")
+		}
+		fn, ok = c.info.Uses[f.Sel].(*types.Func)
+		if !ok {
+			c.reject(call, "S12", "only declared functions can be called here")
+		}
+		if !c.isInternalPkg(fn.Pkg()) {
+			c.invokeExternal(call, fn, spawn, result)
+			return
+		}
+	default:
+		c.reject(call, "S12", "expected a direct call")
+	}
+	if !c.isInternalPkg(fn.Pkg()) {
 		c.reject(call, "S12", "only declared functions can be called here")
 	}
 	sig := fn.Type().(*types.Signature)
@@ -54,7 +80,7 @@ func (c *checker) invoke(call *ast.CallExpr, spawn, result bool) {
 		if !handle(t) {
 			continue
 		}
-		if _, ok := t.(*types.Chan); spawn && !ok {
+		if _, ok := types.Unalias(t).(*types.Chan); spawn && !ok {
 			c.reject(arg, "S14", "private references cannot cross a goroutine boundary")
 		}
 		v := c.variable(arg)
@@ -179,14 +205,34 @@ func (c *checker) expr(e ast.Expr) {
 		if _, ok := v.Type().(*types.Map); !ok && !isSequence(v.Type()) {
 			c.reject(n, "S09", "len requires a sequence or map")
 		}
-	case *ast.StarExpr, *ast.IndexExpr, *ast.SelectorExpr:
+	case *ast.StarExpr, *ast.IndexExpr:
+		c.access(n, false, nil)
+	case *ast.SelectorExpr:
+		if pkgID, ok := un(n.X).(*ast.Ident); ok {
+			if _, ok := c.info.Uses[pkgID].(*types.PkgName); ok {
+				switch obj := c.info.Uses[n.Sel].(type) {
+				case *types.Const:
+					if basic(c.info.TypeOf(n)) || basic(obj.Type()) {
+						return
+					}
+					c.reject(n, "S09", "only base constants can be referenced across packages")
+				case *types.Var:
+					c.reject(n, "S20", "external package variables cannot cross the trust boundary")
+				default:
+					c.reject(n, "S09", "expected a constant or field selection")
+				}
+			}
+		}
 		c.access(n, false, nil)
 	case *ast.CompositeLit:
 		if n.Type == nil {
 			c.reject(n, "S09", "missing struct name")
 		}
+		if sel, ok := un(n.Type).(*ast.SelectorExpr); ok {
+			c.visited[sel] = true
+		}
 		t, ok := c.info.TypeOf(n).(*types.Named)
-		if !ok || t.Obj().Pkg() != c.pkg {
+		if !ok || !c.isInternalPkg(t.Obj().Pkg()) {
 			c.reject(n, "S09", "expected a named data struct")
 		}
 		st, ok := t.Underlying().(*types.Struct)
@@ -206,6 +252,7 @@ func (c *checker) expr(e ast.Expr) {
 }
 
 func isSequence(t types.Type) bool {
+	t = types.Unalias(t)
 	switch t.(type) {
 	case *types.Slice, *types.Array:
 		return true
@@ -223,33 +270,38 @@ func (c *checker) access(e ast.Expr, write bool, path []bool) {
 		}
 		c.touch(v, ".direct", path, write)
 	case *ast.SelectorExpr:
+		if pkgID, ok := un(n.X).(*ast.Ident); ok {
+			if _, ok := c.info.Uses[pkgID].(*types.PkgName); ok {
+				c.reject(n, "S20", "external package variables cannot cross the trust boundary")
+			}
+		}
 		sel := c.info.Selections[n]
 		if sel == nil || sel.Kind() != types.FieldVal || sel.Indirect() || len(sel.Index()) != 1 {
 			c.reject(n, "S10", "explicitly dereference pointers before field selection")
 		}
-		st, ok := c.info.TypeOf(n.X).Underlying().(*types.Struct)
+		st, ok := types.Unalias(c.info.TypeOf(n.X)).Underlying().(*types.Struct)
 		if !ok {
 			c.reject(n, "S10", "select a direct struct field")
 		}
 		c.access(n.X, write, append(fieldPath(st, sel.Index()[0]), path...))
 	case *ast.StarExpr:
 		p := c.variable(n.X)
-		if _, ok := p.Type().(*types.Pointer); !ok {
+		if _, ok := types.Unalias(p.Type()).(*types.Pointer); !ok {
 			c.reject(n, "S10", "expected a pointer")
 		}
 		c.touch(p, ".direct", path, write)
 	case *ast.IndexExpr:
 		a := c.variable(n.X)
-		if m, ok := a.Type().(*types.Map); ok {
+		if m, ok := types.Unalias(a.Type()).(*types.Map); ok {
 			c.expr(n.Index)
 			c.touch(a, "(.lookup "+tag(m.Key())+")", path, write)
 			return
 		}
-		if !isSequence(a.Type()) || write && a.Type() == types.Typ[types.String] {
+		if !isSequence(a.Type()) || write && types.Unalias(a.Type()) == types.Typ[types.String] {
 			c.reject(n, "S10", "invalid sequence base")
 		}
 		if value := c.info.Types[n.Index].Value; value != nil {
-			arr, ok := a.Type().(*types.Array)
+			arr, ok := types.Unalias(a.Type()).(*types.Array)
 			j, exact := constant.Int64Val(constant.ToInt(value))
 			if !ok || !exact || j < 0 || j >= arr.Len() {
 				c.reject(n.Index, "S15", "constant indices require an in-bounds array position")

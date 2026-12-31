@@ -1,4 +1,5 @@
-// Package lean replays freshly reconstructed effect plans in the pinned kernel.
+// Package lean replays freshly reconstructed effect plans and validates
+// front-end translation fidelity inside the pinned Lean kernel.
 package lean
 
 import (
@@ -13,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/myrk-kale/golemm/internal/check"
+	"github.com/myrk-kale/golemm/internal/frontend"
 )
 
 //go:embed Golemm/*.lean lean-toolchain
@@ -24,7 +26,7 @@ func theory() string {
 	var b strings.Builder
 	b.WriteString("import Std\n")
 	// One input unit avoids loading unchecked local .olean files or plugins.
-	for _, name := range []string{"Model", "Preservation", "Access", "Trace", "Safety", "Regions", "Control", "Replay"} {
+	for _, name := range []string{"Model", "Preservation", "Access", "Trace", "Safety", "Regions", "Control", "Replay", "Frontend"} {
 		data, err := files.ReadFile("Golemm/" + name + ".lean")
 		if err != nil {
 			panic(err)
@@ -53,23 +55,47 @@ func signature(s check.Signature) string {
 	return fmt.Sprintf("⟨%d,%s,%t⟩", s.ID, roles(s.Parameters), s.Returns)
 }
 
-// Only pass evidence rebuilt from the package, never deserialized plans.
-func program(e check.Evidence) string {
+func extSite(x check.ExternalCall) string {
+	ret := "none"
+	if x.ReturnRole != nil {
+		ret = fmt.Sprintf("(some %d)", int(*x.ReturnRole))
+	}
+	return fmt.Sprintf("⟨%d,%s,%s,%t⟩", x.BoundaryID, roles(x.Arguments), ret, x.Spawn)
+}
+
+// Only pass evidence and AST rebuilt from the package, never deserialized plans.
+func program(e check.Evidence, fe frontend.Artifact) string {
 	var b strings.Builder
 	b.WriteString(theory())
-	b.WriteString("\nnamespace Golemm.Replay\nset_option maxRecDepth 4096\nset_option maxHeartbeats 8000000\n")
+	b.WriteString("\nnamespace Golemm.Frontend\nset_option maxRecDepth 4096\nset_option maxHeartbeats 8000000\n")
+	fmt.Fprintf(&b, "def frontendProg : SProg := %s\n", fe.LeanSProg)
+
+	plans := make([]string, len(e.Functions))
 	for i, f := range e.Functions {
-		fmt.Fprintf(&b, "def input%d : Plan := %s\ntheorem verified%d : Safe input%d := certified input%d (by decide)\n#print axioms verified%d\n", i, f.Plan, i, i, i, i)
+		plans[i] = f.Plan
 	}
-	var defs, sites []string
-	for _, f := range e.Functions {
-		defs = append(defs, signature(f.Signature))
+	sites := make([]string, len(e.Calls))
+	for i, a := range e.Calls {
+		sites[i] = fmt.Sprintf("⟨%s,%s,%t⟩", signature(a.Callee), roles(a.Arguments), a.Spawn)
 	}
-	for _, a := range e.Calls {
-		sites = append(sites, fmt.Sprintf("⟨%s,%s,%t⟩", signature(a.Callee), roles(a.Arguments), a.Spawn))
+	exts := make([]string, len(e.ExternalCalls))
+	for i, x := range e.ExternalCalls {
+		exts[i] = extSite(x)
 	}
-	fmt.Fprintf(&b, "def signatures : List Signature := [%s]\ndef sites : List Site := [%s]\ntheorem verified%d : Closed signatures sites := linkage signatures sites (by decide)\n#print axioms verified%d\n", strings.Join(defs, ","), strings.Join(sites, ","), len(defs), len(defs))
-	b.WriteString("end Golemm.Replay\n")
+	fmt.Fprintf(&b, "def expectedPlans : List Golemm.Replay.Plan := [%s]\n", strings.Join(plans, ","))
+	fmt.Fprintf(&b, "def expectedCalls : List Golemm.Replay.Site := [%s]\n", strings.Join(sites, ","))
+	fmt.Fprintf(&b, "def expectedExts : List ExtSite := [%s]\n", strings.Join(exts, ","))
+	b.WriteString(`theorem verified0 :
+    (∀ pl ∈ expectedPlans, Golemm.Replay.Safe pl) ∧
+    Golemm.Replay.Closed (progSigs frontendProg) expectedCalls ∧
+    BoundarySafe frontendProg.boundaries expectedExts ∧
+    expectedPlans = frontendProg.funcs.map lowerFunc ∧
+    expectedCalls = lowerCalls frontendProg ∧
+    expectedExts = lowerExtCalls frontendProg :=
+  translation_valid frontendProg expectedPlans expectedCalls expectedExts (by decide)
+#print axioms verified0
+end Golemm.Frontend
+`)
 	return b.String()
 }
 
@@ -83,11 +109,11 @@ func audit(output string, count int) error {
 		if line == "" {
 			continue
 		}
-		if line == fmt.Sprintf("'Golemm.Replay.verified%d' does not depend on any axioms", n) {
+		if line == fmt.Sprintf("'Golemm.Frontend.verified%d' does not depend on any axioms", n) {
 			n++
 			continue
 		}
-		pre := fmt.Sprintf("'Golemm.Replay.verified%d' depends on axioms: [", n)
+		pre := fmt.Sprintf("'Golemm.Frontend.verified%d' depends on axioms: [", n)
 		if !strings.HasPrefix(line, pre) || !strings.HasSuffix(line, "]") {
 			return fmt.Errorf("unexpected Lean result: %.400s", line)
 		}
@@ -106,7 +132,10 @@ func audit(output string, count int) error {
 	return nil
 }
 
-func Replay(ctx context.Context, e check.Evidence) error {
+func Replay(ctx context.Context, e check.Evidence, fe frontend.Artifact) error {
+	if len(e.Functions) == 0 || fe.LeanSProg == "" {
+		return fmt.Errorf("missing proof obligations")
+	}
 	dir, err := os.MkdirTemp("", "golemm-lean-")
 	if err != nil {
 		return err
@@ -146,9 +175,9 @@ func Replay(ctx context.Context, e check.Evidence) error {
 	if !strings.HasPrefix(version, "Lean (version "+Version+",") {
 		return fmt.Errorf("Lean %s required, got %.120s", Version, version)
 	}
-	result, err := run(program(e), "--trust=0", "-j2", "-DwarningAsError=true", "--stdin")
+	result, err := run(program(e, fe), "--trust=0", "-j2", "-DwarningAsError=true", "--stdin")
 	if err != nil {
 		return err
 	}
-	return audit(result, len(e.Functions)+1)
+	return audit(result, 1)
 }

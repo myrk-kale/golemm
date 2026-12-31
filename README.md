@@ -65,12 +65,12 @@ Install the command on your Go binary path with `go install .`. There are no thi
 ## Command line
 
 ~~~text
-golemm check  [-target os/arch] [-o report.json] DIRECTORY
-golemm verify [-target os/arch] -cert report.json DIRECTORY
+golemm check  [-target os/arch] [-boundaries file.json] [-o report.json] DIRECTORY
+golemm verify [-target os/arch] [-boundaries file.json] -cert report.json DIRECTORY
 golemm version
 ~~~
 
-`check` writes deterministic JSON to stdout or a **new** file. Diagnostics go to stderr. `verify` rebuilds the evidence from the directory, compares it byte for byte, and reruns the proof obligations. Reuse the same target, Go patch version and checker revision for replay. Use a clean checkout when checking a build.
+`check` writes deterministic JSON to stdout or a **new** file. Diagnostics go to stderr. `verify` rebuilds the evidence from the directory (and any active boundary manifest), compares it byte for byte, and reruns the Lean proof obligations. Reuse the same target, Go patch version, boundary manifest and checker revision for replay. Use a clean checkout when checking a build.
 
 | Exit | Meaning | CI action |
 |---|---|---|
@@ -82,9 +82,9 @@ Automation should require successful completion of the exact `check` or `verify`
 
 ## Scope and guarantees
 
-**Experimental, profile 0.1.** The checker accepts one closed `main` package with no imports. Local mutation, recursion, arrays, structs, maps, slices, channels and direct goroutine launches are supported under the [19 rules](docs/subset.md). This excludes most existing Go applications. The profile intentionally rejects many safe programs.
+**Experimental, profile 0.2.** The checker verifies the `main` package together with all internal packages of the same Go module, while allowing explicit imports of the Go standard library and third-party modules across a verified trust boundary. Local mutation, recursion, arrays, structs, maps, slices, channels, direct goroutine launches and external boundary contracts are supported under the [20 rules](docs/subset.md). External package implementations are not analyzed; instead, calls across the boundary are checked against explicit or pure-data contracts (`S20`) and recorded in the certificate.
 
-The [Lean theorem](formal/lean/Golemm/Control.lean) covers data races, memory corruption, nil dereferences, use-after-free, double-free and invalid accesses **in the formal effect model**. The command checks a plan per function and a separate call table in Lean. Correct extraction from Go, runtime contracts, and building the same sources remain trust assumptions. The certificate does not prove equivalence between Go and the model, or certify a binary.
+The [Lean theorems](formal/lean/Golemm/Frontend.lean) cover data races, memory corruption, nil dereferences, use-after-free, double-free and invalid accesses **in the formal effect model**, and formally validate the front-end lowering from the serialized Go-subset AST (`Frontend.lean`, `translation_valid`) against the function plans, call table and external boundary calls emitted by the Go analyzer. Any omitted goroutine launch, dropped dereference, unguarded access or uncontracted external boundary call is rejected by the Lean kernel. Syntactic serialization, Go compiler/runtime contracts, external dependencies honoring their recorded boundary contracts, and building the exact verified sources remain trust assumptions.
 
 Blocking forever, running out of memory, integer overflow and incorrect results are outside the six properties. See the [verification boundary](docs/verification.md) before relying on a result.
 

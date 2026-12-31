@@ -11,6 +11,7 @@ import (
 // Plan contains only fixed constructors, booleans and nonnegative numbers.
 // Names and token spellings from Go never become Lean syntax.
 type Function struct {
+	Package   string `json:",omitempty"`
 	Name      string
 	Signature Signature
 	Plan      string
@@ -43,10 +44,10 @@ func (c *checker) branch(build func()) string {
 	return nested.plan()
 }
 
-func tag(t types.Type) string { return strconv.Itoa(int(t.(*types.Basic).Kind())) }
+func tag(t types.Type) string { return strconv.Itoa(int(types.Unalias(t).(*types.Basic).Kind())) }
 
 func dataShape(t types.Type) string {
-	switch x := t.(type) {
+	switch x := types.Unalias(t).(type) {
 	case *types.Basic:
 		if x.Kind() == types.String {
 			return ".text"
@@ -80,7 +81,7 @@ func fieldPath(s *types.Struct, index int) []bool {
 }
 
 func shape(t types.Type) (string, types.Type) {
-	switch x := t.(type) {
+	switch x := types.Unalias(t).(type) {
 	case *types.Pointer:
 		return ".cell", x.Elem()
 	case *types.Slice:

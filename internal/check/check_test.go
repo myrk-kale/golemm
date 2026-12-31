@@ -26,7 +26,15 @@ func analyze(t testing.TB, src string) (Evidence, error) {
 
 func TestReject(t *testing.T) {
 	cases := []struct{ name, rule, src string }{
-		{"import", "S02", `import "os";func main(){os.Exit(0)}`},
+		{"importUnsafe", "S02", `import "unsafe";func main(){_ = unsafe.Sizeof(1)}`},
+		{"importBlank", "S02", `import _ "os";func main(){}`},
+		{"importDot", "S02", `import . "fmt";func main(){Println(1)}`},
+		{"extGlobalVar", "S20", `import "os";func main(){x:=os.Args; _ = x}`},
+		{"extGlobalWrite", "S20", `import "os";func main(){s:=make([]string, 0); os.Args = s}`},
+		{"extMutableHandle", "S20", `import "sort";func main(){s:=make([]int,2);sort.Ints(s)}`},
+		{"extAnyHandle", "S20", `import "fmt";func main(){p:=new(int);fmt.Println(p)}`},
+		{"extReturnHandle", "S20", `import "strings";func main(){parts:=strings.Split("a,b",",");_ = parts}`},
+		{"extGoSpawn", "S20", `import "fmt";func main(){go fmt.Println("hi")}`},
 		{"global", "S02", `var x int;func main(){x++}`},
 		{"init", "S07", `func init(){};func main(){}`},
 		{"directive", "S02", "//go:build linux\nfunc main(){}"},
@@ -109,10 +117,62 @@ func TestAccepted(t *testing.T) {
 		`type A struct{foo int;bar string};func main(){p:=new(A);(*p).foo=2;(*p).bar="x"}`,
 		`func main(){var n int=2;n--;m:=make(map[string]int);m["x"]=n;n=m["absent"]}`,
 		`func main(){for {}}`,
+		`import "fmt";func main(){fmt.Println("ok", 42)}`,
+		`import ("math"; "strconv"; "strings");func main(){raw:=strconv.Itoa(math.MaxInt32); s:=strings.ToUpper(raw); if len(s) > 0 {}}`,
 	} {
 		if _, err := analyze(t, src); err != nil {
 			t.Errorf("%s: %v", src, err)
 		}
+	}
+}
+
+func TestBoundaryContracts(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "main.go", `package main
+import (
+	"sort"
+	"strings"
+)
+func main() {
+	s := make([]int, 0)
+	s = append(s, 3)
+	s = append(s, 1)
+	sort.Ints(s)
+	parts := strings.Split("a,b", ",")
+	for i := 0; i < len(parts); i++ {
+		part := parts[i]
+		if len(part) > 0 {
+		}
+	}
+}
+`)
+	// Without contracts, both sort.Ints(s) and strings.Split must be rejected with S20.
+	if _, err := Analyze(dir, linux); err == nil || !strings.Contains(err.Error(), "S20") {
+		t.Fatalf("expected S20 rejection without contracts, got %v", err)
+	}
+	// With explicit contracts, both are accepted and recorded in Evidence.
+	write(t, dir, "golemm.boundaries.json", `{
+  "contracts": [
+    {"package": "sort", "symbol": "Ints", "args": ["borrow"], "return": "none"},
+    {"package": "strings", "symbol": "Split", "args": ["data", "data"], "return": "fresh_handle"}
+  ]
+}`)
+	ev, err := Analyze(dir, linux)
+	if err != nil {
+		t.Fatalf("expected acceptance with boundary contracts: %v", err)
+	}
+	if len(ev.Dependencies) != 2 || len(ev.Boundaries) != 2 || len(ev.ExternalCalls) != 2 || ev.BoundaryFileSHA256 == "" {
+		t.Fatalf("incomplete boundary evidence: deps=%d boundaries=%d calls=%d sha=%q",
+			len(ev.Dependencies), len(ev.Boundaries), len(ev.ExternalCalls), ev.BoundaryFileSHA256)
+	}
+	// A contract combining borrow + allow_spawn must be rejected fail-closed.
+	write(t, dir, "golemm.boundaries.json", `{
+  "contracts": [
+    {"package": "sort", "symbol": "Ints", "args": ["borrow"], "return": "none", "allow_spawn": true}
+  ]
+}`)
+	if _, err := Analyze(dir, linux); err == nil || !strings.Contains(err.Error(), "S20") {
+		t.Fatalf("expected S20 rejection for allow_spawn with borrow, got %v", err)
 	}
 }
 

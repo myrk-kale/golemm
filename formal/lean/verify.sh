@@ -6,7 +6,7 @@ trap 'rm -f "$build"/Golemm/*.olean "$build"/audit.txt; rmdir "$build/Golemm" "$
 mkdir "$build/Golemm"
 export LEAN_PATH="$build"
 lean --version
-for name in Model Data Preservation Access Trace Safety Regions Control Replay Values Examples; do
+for name in Model Data Preservation Access Trace Safety Regions Control Replay Frontend Values Examples; do
   echo "Golemm.$name"
   lean -DwarningAsError=true -o "$build/Golemm/$name.olean" "Golemm/$name.lean"
 done
@@ -20,7 +20,11 @@ import pathlib
 import re
 import sys
 
-required = {"Replay.certified", "Replay.linkage", "soundness", "SG", "transport", "publication",
+required = {"Replay.certified", "Replay.linkage",
+            "Frontend.boundariesVerified", "Frontend.goCall_recorded", "Frontend.goExtCall_recorded",
+            "Frontend.goCall_no_private_escape", "Frontend.goExtCall_no_private_escape",
+            "Frontend.frontend_sound", "Frontend.translation_valid",
+            "soundness", "SG", "transport", "publication",
             "Examples.trafficSafe", "Examples.unsafeRejected", "siblings", "Examples.loopSafe",
             "fieldStore", "noMessageReference"}
 approved = {"propext", "Quot.sound", "Classical.choice"}
