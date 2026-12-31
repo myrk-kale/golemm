@@ -146,12 +146,7 @@ func TestTrustBoundariesAndMultiPackageReplay(t *testing.T) {
 		t.Skip("requires Lean")
 	}
 	root := t.TempDir()
-	// Create a simulated third-party module outside the application module,
-	// containing unsafe/goroutine internals that golemm must NOT analyze.
 	extDir := filepath.Join(root, "thirdparty")
-	if err := os.MkdirAll(extDir, 0700); err != nil {
-		t.Fatal(err)
-	}
 	writeFile := func(path, content string) {
 		t.Helper()
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -178,7 +173,6 @@ func Label(n int) string {
 }
 `)
 
-	// Create the application module with an internal package + external imports.
 	appDir := filepath.Join(root, "app")
 	writeFile(filepath.Join(appDir, "go.mod"), "module example.com/myapp\n\ngo 1.26.0\n\nrequire example.com/extlib v0.0.0\n\nreplace example.com/extlib => ../thirdparty\n")
 	writeFile(filepath.Join(appDir, "calc", "calc.go"), `package calc
@@ -190,7 +184,7 @@ type Summary struct {
 func Sum(xs []int) Summary {
 	acc := 0
 	for i := 0; i < len(xs); i++ {
-		acc = acc + xs[i]
+		acc += xs[i]
 	}
 	return Summary{Total: acc}
 }
@@ -205,12 +199,11 @@ import (
 )
 
 func main() {
-	xs := make([]int, 0)
-	xs = append(xs, 10)
-	xs = append(xs, 20)
+	xs := make([]int, 0, 4)
+	xs = append(xs, 10, 20)
 	res := calc.Sum(xs)
 	tag := extlib.Label(res.Total)
-	buf := make([]uint8, 4)
+	buf := make([]byte, 4)
 	extlib.Process(buf)
 	fmt.Println(tag, res.Total)
 }
@@ -219,9 +212,6 @@ func main() {
 	// Without a borrow contract for extlib.Process(buf), golemm must fail closed (exit 1).
 	command(t, 1, "check", appDir)
 
-	// With an explicit borrow contract for extlib.Process, golemm checks the internal
-	// packages (main + calc), skips extlib's unsafe implementation, verifies all boundaries
-	// and front-end translation in Lean, and records trusted deps in the certificate.
 	boundaryPath := filepath.Join(appDir, "golemm.boundaries.json")
 	writeFile(boundaryPath, `{
   "contracts": [
@@ -267,11 +257,11 @@ func main() {
 		t.Fatalf("expected 3 external boundary calls, got %+v", parsed.ExternalCalls)
 	}
 
-	// Mutating the boundary contract file must invalidate verification!
+	// Mutating the boundary contract file must invalidate verification.
 	writeFile(boundaryPath, `{"contracts": [{"package": "example.com/extlib", "symbol": "Process", "args": ["borrow"], "return": "none"}]}`)
 	command(t, 2, "verify", "-cert", certPath, appDir)
 
-	// Introducing an S15 bug inside the internal package `calc` MUST be caught!
+	// Introducing an S15 bug inside the internal package `calc` MUST be caught.
 	writeFile(filepath.Join(appDir, "calc", "calc.go"), `package calc
 
 type Summary struct {
@@ -283,4 +273,313 @@ func Sum(xs []int) Summary {
 }
 `)
 	command(t, 1, "check", appDir)
+}
+
+func TestProductionHTTPAPI(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires Lean")
+	}
+	dir := t.TempDir()
+	src := `package main
+
+import (
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"os"
+)
+
+type HealthResp struct {
+	Status string ` + "`json:\"status\"`" + `
+	Code   int    ` + "`json:\"code\"`" + `
+}
+
+type EchoReq struct {
+	Message string ` + "`json:\"message\"`" + `
+}
+
+func handleHealth(w http.ResponseWriter, r *http.Request) {
+	payload := HealthResp{Status: "ok", Code: http.StatusOK}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	hdr := w.Header()
+	hdr.Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, writeErr := w.Write(body)
+	if writeErr != nil {
+		slog.Error("write failed", "err", writeErr.Error())
+	}
+}
+
+func loadConfig(path string) (EchoReq, error) {
+	var cfg EchoReq
+	f, err := os.Open(path)
+	if err != nil {
+		return cfg, err
+	}
+	defer f.Close()
+	raw, readErr := os.ReadFile(path)
+	if readErr != nil {
+		return cfg, readErr
+	}
+	out := new(EchoReq)
+	if uErr := json.Unmarshal(raw, out); uErr != nil {
+		return cfg, uErr
+	}
+	return *out, nil
+}
+
+func main() {
+	cfg, err := loadConfig("config.json")
+	if err != nil {
+		slog.Warn("using default config", "err", err.Error())
+	} else {
+		slog.Info("loaded config", "msg", cfg.Message)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", handleHealth)
+	if listenErr := http.ListenAndServe(":8080", mux); listenErr != nil {
+		slog.Error("server exited", "err", listenErr.Error())
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cert := filepath.Join(dir, "api.json")
+	command(t, 0, "check", "-o", cert, dir)
+	command(t, 0, "verify", "-cert", cert, dir)
+
+	// Negative test: defer f.Close() BEFORE checking err != nil must be rejected.
+	badDir := t.TempDir()
+	badSrc := `package main
+
+import "os"
+
+func main() {
+	f, err := os.Open("config.json")
+	defer f.Close()
+	if err != nil {
+		return
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(badDir, "main.go"), []byte(badSrc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command(t, 1, "check", badDir)
+}
+
+func TestProductionCLIAndAlgorithms(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires Lean")
+	}
+	dir := t.TempDir()
+	src := `package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+type MetricID int64
+
+const (
+	ModeSum = iota
+	ModeAvg
+)
+
+type Stats struct {
+	ID    MetricID
+	Count int
+	Total float64
+}
+
+func (s *Stats) Add(v float64) {
+	s.Count++
+	s.Total += v
+}
+
+func (s Stats) Mean() float64 {
+	if s.Count == 0 {
+		return 0.0
+	}
+	return s.Total / float64(s.Count)
+}
+
+func hashText(input string) string {
+	raw := []byte(input)
+	digest := sha256.Sum256(raw)
+	buf := make([]byte, 0, 32)
+	for _, b := range digest {
+		buf = append(buf, b)
+	}
+	res := hex.EncodeToString(buf)
+	return res
+}
+
+func main() {
+	csvFlag := flag.String("vals", "10,3,7,2", "comma-separated ints")
+	modeFlag := flag.Int("mode", ModeSum, "0=sum, 1=avg")
+	flag.Parse()
+
+	parts := strings.Split(*csvFlag, ",")
+	nums := make([]int, 0, 16)
+	seen := make(map[int]int)
+	st := new(Stats)
+	st.ID = MetricID(1)
+
+	for _, part := range parts {
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			fmt.Println("skip:", err.Error())
+			continue
+		}
+		nums = append(nums, n)
+		seen[n] += 1
+		st.Add(float64(n))
+	}
+	sort.Ints(nums)
+
+	copied := make([]int, uint(len(nums)))
+	nCopied := copy(copied, nums)
+	idx := 0
+	if nCopied > 0 {
+		if 0 <= idx && idx < len(copied) {
+			lo := min(copied[idx], 0)
+			hi := max(lo, 1<<3)
+			delete(seen, hi)
+		}
+	}
+
+	out := bytes.NewBufferString("hash=")
+	digestStr := hashText(*csvFlag)
+	_, _ = out.WriteString(digestStr)
+	summary := out.String()
+	snap := *st
+	switch *modeFlag {
+	case ModeAvg:
+		meanVal := snap.Mean()
+		fmt.Println(summary, meanVal)
+	default:
+		fmt.Println(summary, snap.Total)
+	}
+	clear(seen)
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cert := filepath.Join(dir, "cli.json")
+	command(t, 0, "check", "-o", cert, dir)
+	command(t, 0, "verify", "-cert", cert, dir)
+}
+
+func TestProductionHighConcurrency(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires Lean")
+	}
+	dir := t.TempDir()
+	src := `package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+type Job struct {
+	ID    int
+	Value int
+}
+
+type Result struct {
+	ID     int
+	Output int
+	Err    error
+}
+
+func worker(ctx context.Context, id int, jobs <-chan Job, results chan<- Result) {
+	for job := range jobs {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			results <- Result{ID: job.ID, Err: ctxErr}
+			return
+		}
+		if job.Value < 0 {
+			negErr := errors.New("negative input")
+			results <- Result{ID: job.ID, Err: negErr}
+			continue
+		}
+		results <- Result{ID: job.ID, Output: job.Value * 2}
+	}
+}
+
+func main() {
+	ctx := context.Background()
+	jobs := make(chan Job, 8)
+	results := make(chan Result, 8)
+
+	for w := range 4 {
+		go worker(ctx, w, jobs, results)
+	}
+	for i := range 6 {
+		jobs <- Job{ID: i, Value: i - 1}
+	}
+	close(jobs)
+
+	timeout := time.After(time.Second)
+	done := 0
+	for done < 6 {
+		select {
+		case res := <-results:
+			done++
+			resErr := res.Err
+			if resErr != nil {
+				fmt.Println("job failed", res.ID, resErr.Error())
+			} else {
+				fmt.Println("job ok", res.ID, res.Output)
+			}
+		case <-timeout:
+			fmt.Println("timed out")
+			done = 6
+		}
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cert := filepath.Join(dir, "pool.json")
+	command(t, 0, "check", "-o", cert, dir)
+	command(t, 0, "verify", "-cert", cert, dir)
+
+	// Negative test: sending a mutable slice across a goroutine boundary MUST still be rejected (S14).
+	badDir := t.TempDir()
+	badSrc := `package main
+
+func badWorker(buf []int) {
+	if len(buf) > 0 {
+		buf[0] = 1
+	}
+}
+
+func main() {
+	s := make([]int, 4)
+	go badWorker(s)
+}
+`
+	if err := os.WriteFile(filepath.Join(badDir, "main.go"), []byte(badSrc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command(t, 1, "check", badDir)
 }

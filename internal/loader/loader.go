@@ -50,18 +50,26 @@ type Dependency struct {
 type ArgMode string
 
 const (
-	ArgData    ArgMode = "data"
-	ArgBorrow  ArgMode = "borrow"
-	ArgChannel ArgMode = "channel"
+	ArgData     ArgMode = "data"
+	ArgRead     ArgMode = "read"
+	ArgBorrow   ArgMode = "borrow"
+	ArgChannel  ArgMode = "channel"
+	ArgShared   ArgMode = "shared"
+	ArgCallback ArgMode = "callback"
 )
 
 type RetMode string
 
 const (
-	RetNone         RetMode = "none"
-	RetData         RetMode = "data"
-	RetFreshHandle  RetMode = "fresh_handle"
-	RetFreshChannel RetMode = "fresh_channel"
+	RetNone            RetMode = "none"
+	RetData            RetMode = "data"
+	RetError           RetMode = "error"
+	RetFreshHandle     RetMode = "fresh_handle"
+	RetFreshChannel    RetMode = "fresh_channel"
+	RetFreshShared     RetMode = "fresh_shared"
+	RetFallibleHandle  RetMode = "fallible_handle"
+	RetFallibleChannel RetMode = "fallible_channel"
+	RetFallibleShared  RetMode = "fallible_shared"
 )
 
 type Boundary struct {
@@ -69,10 +77,27 @@ type Boundary struct {
 	Package    string
 	Symbol     string
 	Args       []ArgMode
-	Variadic   bool `json:",omitempty"`
-	Return     RetMode
-	AllowSpawn bool `json:",omitempty"`
-	Inferred   bool `json:",omitempty"`
+	Variadic   bool      `json:",omitempty"`
+	Returns    []RetMode `json:",omitempty"`
+	AllowSpawn bool      `json:",omitempty"`
+	Source     string    `json:",omitempty"`
+}
+
+func (b Boundary) FalliblePair() (int, int, bool) {
+	handleIdx := -1
+	errIdx := -1
+	for i, r := range b.Returns {
+		switch r {
+		case RetFallibleHandle, RetFallibleChannel, RetFallibleShared:
+			handleIdx = i
+		case RetError:
+			errIdx = i
+		}
+	}
+	if handleIdx >= 0 && errIdx >= 0 {
+		return handleIdx, errIdx, true
+	}
+	return -1, -1, false
 }
 
 type Options struct {
@@ -99,6 +124,7 @@ type Program struct {
 	InternalByPkg      map[*types.Package]*Package
 	Dependencies       []Dependency
 	ExplicitBoundaries map[BoundaryKey]Boundary
+	OpaqueTypes        map[OpaqueKey]OpaqueType
 	BoundaryFileSHA256 string
 }
 
@@ -117,13 +143,38 @@ func BoundaryID(pkgPath, symbol string) int {
 }
 
 var (
-	fileName   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*\.go$`)
-	identifier = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
-	toolchain  = regexp.MustCompile(`^go1\.26(\.[0-9]+)?$`)
+	fileName       = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*\.go$`)
+	identifier     = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`)
+	toolchain      = regexp.MustCompile(`^go1\.26(\.[0-9]+)?$`)
+	platformSuffix = map[string]bool{
+		"aix": true, "android": true, "darwin": true, "dragonfly": true, "freebsd": true,
+		"hurd": true, "illumos": true, "ios": true, "js": true, "linux": true, "netbsd": true,
+		"openbsd": true, "plan9": true, "solaris": true, "unix": true, "wasip1": true, "windows": true,
+		"386": true, "amd64": true, "arm": true, "arm64": true, "loong64": true, "mips": true,
+		"mips64": true, "mips64le": true, "mipsle": true, "ppc64": true, "ppc64le": true,
+		"riscv64": true, "s390x": true, "wasm": true,
+	}
 )
 
+func hasPlatformSuffix(name string) bool {
+	base := strings.TrimSuffix(name, ".go")
+	parts := strings.Split(base, "_")
+	if len(parts) < 2 {
+		return false
+	}
+	return platformSuffix[parts[len(parts)-1]]
+}
+
+type opaqueSpecJSON struct {
+	Package string     `json:"package"`
+	Name    string     `json:"type"`
+	Pointer bool       `json:"pointer"`
+	Mode    OpaqueMode `json:"mode"`
+}
+
 type boundaryFileJSON struct {
-	Contracts []boundarySpecJSON `json:"contracts"`
+	OpaqueTypes []opaqueSpecJSON   `json:"opaque_types"`
+	Contracts   []boundarySpecJSON `json:"contracts"`
 }
 
 type boundarySpecJSON struct {
@@ -132,93 +183,139 @@ type boundarySpecJSON struct {
 	Args       []ArgMode `json:"args"`
 	Variadic   bool      `json:"variadic"`
 	Return     RetMode   `json:"return"`
+	Returns    []RetMode `json:"returns"`
 	AllowSpawn bool      `json:"allow_spawn"`
 }
 
-func loadBoundaries(dir, explicit string) (map[BoundaryKey]Boundary, string, error) {
+func loadBoundaries(dir, explicit string) (map[BoundaryKey]Boundary, map[OpaqueKey]OpaqueType, string, error) {
+	boundaries := StdlibBoundaries()
+	opaques := StdlibOpaqueTypes()
 	path := explicit
 	if path == "" {
 		candidate := filepath.Join(dir, DefaultBoundaryFile)
 		info, err := os.Lstat(candidate)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return map[BoundaryKey]Boundary{}, "", nil
+				return boundaries, opaques, "", nil
 			}
-			return nil, "", err
+			return nil, nil, "", err
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return nil, "", Diagnostic{DefaultBoundaryFile, "S20", "boundary file must be a regular file without symlinks"}
+			return nil, nil, "", Diagnostic{DefaultBoundaryFile, "S20", "boundary file must be a regular file without symlinks"}
 		}
 		path = candidate
 	} else {
 		info, err := os.Lstat(path)
 		if err != nil {
-			return nil, "", err
+			return nil, nil, "", err
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return nil, "", Diagnostic{path, "S20", "boundary file must be a regular file without symlinks"}
+			return nil, nil, "", Diagnostic{path, "S20", "boundary file must be a regular file without symlinks"}
 		}
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var cfg boundaryFileJSON
 	if err := dec.Decode(&cfg); err != nil {
-		return nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid boundary contract file: %v", err)}
+		return nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid boundary contract file: %v", err)}
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return nil, "", Diagnostic{path, "S20", "unexpected trailing data in boundary contract file"}
+		return nil, nil, "", Diagnostic{path, "S20", "unexpected trailing data in boundary contract file"}
 	}
-	out := make(map[BoundaryKey]Boundary, len(cfg.Contracts))
-	for _, spec := range cfg.Contracts {
-		if spec.Package == "" || spec.Symbol == "" {
-			return nil, "", Diagnostic{path, "S20", "boundary contract requires non-empty package and symbol"}
+	seenOpaques := make(map[OpaqueKey]bool, len(cfg.OpaqueTypes))
+	for _, spec := range cfg.OpaqueTypes {
+		if spec.Package == "" || spec.Name == "" {
+			return nil, nil, "", Diagnostic{path, "S20", "opaque type requires non-empty package and type"}
 		}
 		if spec.Package == "unsafe" || spec.Package == "C" {
-			return nil, "", Diagnostic{path, "S02", "unsafe and C packages cannot be contracted"}
+			return nil, nil, "", Diagnostic{path, "S02", "unsafe and C types cannot be contracted"}
+		}
+		switch spec.Mode {
+		case OpaqueValue, OpaqueConfined, OpaqueShared:
+		default:
+			return nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid opaque type mode %q", spec.Mode)}
+		}
+		key := OpaqueKey{Package: spec.Package, Name: spec.Name, Pointer: spec.Pointer}
+		if seenOpaques[key] {
+			return nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("duplicate opaque type %s.%s", spec.Package, spec.Name)}
+		}
+		seenOpaques[key] = true
+		opaques[key] = OpaqueType{
+			Package: spec.Package,
+			Name:    spec.Name,
+			Pointer: spec.Pointer,
+			Mode:    spec.Mode,
+			Source:  "manifest",
+		}
+	}
+	seenContracts := make(map[BoundaryKey]bool, len(cfg.Contracts))
+	for _, spec := range cfg.Contracts {
+		if spec.Package == "" || spec.Symbol == "" {
+			return nil, nil, "", Diagnostic{path, "S20", "boundary contract requires non-empty package and symbol"}
+		}
+		if spec.Package == "unsafe" || spec.Package == "C" {
+			return nil, nil, "", Diagnostic{path, "S02", "unsafe and C packages cannot be contracted"}
 		}
 		if spec.Variadic && len(spec.Args) == 0 {
-			return nil, "", Diagnostic{path, "S20", "variadic boundary contract requires at least one argument mode"}
+			return nil, nil, "", Diagnostic{path, "S20", "variadic boundary contract requires at least one argument mode"}
 		}
 		for _, m := range spec.Args {
 			switch m {
-			case ArgData, ArgChannel:
-			case ArgBorrow:
+			case ArgData, ArgChannel, ArgShared, ArgCallback:
+			case ArgRead, ArgBorrow:
 				if spec.AllowSpawn {
-					return nil, "", Diagnostic{path, "S20", "allow_spawn cannot be combined with borrow handle arguments"}
+					return nil, nil, "", Diagnostic{path, "S20", "allow_spawn cannot be combined with read or borrow handle arguments"}
 				}
 			default:
-				return nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid argument boundary mode %q", m)}
+				return nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid argument boundary mode %q", m)}
 			}
 		}
-		ret := spec.Return
-		if ret == "" {
-			ret = RetNone
+		if spec.Return != "" && len(spec.Returns) > 0 {
+			return nil, nil, "", Diagnostic{path, "S20", "specify either return or returns, not both"}
 		}
-		switch ret {
-		case RetNone, RetData, RetFreshHandle, RetFreshChannel:
-		default:
-			return nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid return boundary mode %q", ret)}
+		var rets []RetMode
+		if len(spec.Returns) > 0 {
+			rets = append([]RetMode(nil), spec.Returns...)
+		} else if spec.Return != "" && spec.Return != RetNone {
+			rets = []RetMode{spec.Return}
+		}
+		fallibles := 0
+		hasErr := false
+		for _, r := range rets {
+			switch r {
+			case RetData, RetFreshHandle, RetFreshChannel, RetFreshShared:
+			case RetError:
+				hasErr = true
+			case RetFallibleHandle, RetFallibleChannel, RetFallibleShared:
+				fallibles++
+			default:
+				return nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid return boundary mode %q", r)}
+			}
+		}
+		if fallibles > 1 || (fallibles == 1 && !hasErr) {
+			return nil, nil, "", Diagnostic{path, "S20", "fallible return requires exactly one fallible handle paired with an error return"}
 		}
 		key := BoundaryKey{Package: spec.Package, Symbol: spec.Symbol}
-		if _, dup := out[key]; dup {
-			return nil, "", Diagnostic{path, "S20", fmt.Sprintf("duplicate boundary contract for %s.%s", spec.Package, spec.Symbol)}
+		if seenContracts[key] {
+			return nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("duplicate boundary contract for %s.%s", spec.Package, spec.Symbol)}
 		}
-		out[key] = Boundary{
+		seenContracts[key] = true
+		boundaries[key] = Boundary{
 			ID:         BoundaryID(spec.Package, spec.Symbol),
 			Package:    spec.Package,
 			Symbol:     spec.Symbol,
 			Args:       append([]ArgMode(nil), spec.Args...),
 			Variadic:   spec.Variadic,
-			Return:     ret,
+			Returns:    rets,
 			AllowSpawn: spec.AllowSpawn,
-			Inferred:   false,
+			Source:     "manifest",
 		}
 	}
-	return out, fmt.Sprintf("%x", sha256.Sum256(raw)), nil
+	return boundaries, opaques, fmt.Sprintf("%x", sha256.Sum256(raw)), nil
 }
 
 type listModule struct {
@@ -318,8 +415,11 @@ func readDirFiles(fs *token.FileSet, dir, prefix string) ([]*ast.File, []Source,
 		default:
 			continue
 		}
-		if !fileName.MatchString(name) || !e.Type().IsRegular() {
-			return nil, nil, nil, "", Diagnostic{name, "S02", "expected a regular source named [A-Za-z][A-Za-z0-9]*.go"}
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if !fileName.MatchString(name) || hasPlatformSuffix(name) || !e.Type().IsRegular() {
+			return nil, nil, nil, "", Diagnostic{name, "S02", "expected a regular source without platform suffixes"}
 		}
 		path := filepath.Join(dir, name)
 		info, err := os.Lstat(path)
@@ -417,7 +517,7 @@ func Load(dir, target string, opts Options) (*Program, error) {
 	_, arch, _ := strings.Cut(target, "/")
 	sizes := types.SizesFor("gc", arch)
 
-	explicit, boundarySHA, err := loadBoundaries(dir, opts.BoundaryFile)
+	explicit, opaques, boundarySHA, err := loadBoundaries(dir, opts.BoundaryFile)
 	if err != nil {
 		return nil, err
 	}
@@ -435,6 +535,7 @@ func Load(dir, target string, opts Options) (*Program, error) {
 		Sizes:              sizes,
 		InternalByPkg:      make(map[*types.Package]*Package),
 		ExplicitBoundaries: explicit,
+		OpaqueTypes:        opaques,
 		BoundaryFileSHA256: boundarySHA,
 	}
 

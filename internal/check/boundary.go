@@ -9,13 +9,14 @@ import (
 )
 
 type ExternalCall struct {
-	Site       int
-	BoundaryID int
-	Package    string
-	Symbol     string
-	Arguments  []Role
-	ReturnRole *Role `json:",omitempty"`
-	Spawn      bool
+	Site        int
+	BoundaryID  int
+	Package     string
+	Symbol      string
+	Arguments   []Role
+	ReturnRoles []Role      `json:",omitempty"`
+	Callbacks   []Signature `json:",omitempty"`
+	Spawn       bool
 }
 
 func isAnyInterface(t types.Type) bool {
@@ -24,6 +25,12 @@ func isAnyInterface(t types.Type) bool {
 }
 
 func (c *checker) isVerifiedDataType(t types.Type) bool {
+	if isErrorType(t) {
+		return true
+	}
+	if ot, _, ok := c.prog.MatchOpaqueType(t); ok {
+		return ot.Mode == loader.OpaqueValue
+	}
 	t = types.Unalias(t)
 	if basic(t) {
 		return true
@@ -34,6 +41,9 @@ func (c *checker) isVerifiedDataType(t types.Type) bool {
 	case *types.Named:
 		if !c.isInternalPkg(x.Obj().Pkg()) {
 			return false
+		}
+		if basic(x.Underlying()) {
+			return true
 		}
 		st, ok := x.Underlying().(*types.Struct)
 		if !ok || st.NumFields() == 0 {
@@ -50,27 +60,35 @@ func (c *checker) isVerifiedDataType(t types.Type) bool {
 }
 
 func (c *checker) isVerifiedType(t types.Type) bool {
-	t = types.Unalias(t)
 	if c.isVerifiedDataType(t) {
 		return true
 	}
-	switch x := t.(type) {
+	if _, _, ok := c.prog.MatchOpaqueType(t); ok {
+		return true
+	}
+	switch x := types.Unalias(t).(type) {
 	case *types.Pointer:
 		return c.isVerifiedDataType(x.Elem())
 	case *types.Slice:
 		return c.isVerifiedDataType(x.Elem())
 	case *types.Map:
-		return basic(types.Unalias(x.Key())) && c.isVerifiedDataType(x.Elem())
+		return c.isMapKeyType(x.Key()) && c.isVerifiedDataType(x.Elem())
 	case *types.Chan:
-		return x.Dir() == types.SendRecv && c.isVerifiedDataType(x.Elem())
+		return c.isVerifiedDataType(x.Elem())
 	}
 	return false
 }
 
-func (c *checker) inferPureBoundary(pkgPath string, fn *types.Func) (loader.Boundary, bool) {
+func (c *checker) inferPureBoundary(pkgPath, symbol string, fn *types.Func) (loader.Boundary, bool) {
 	sig := fn.Type().(*types.Signature)
+	var modes []loader.ArgMode
+	if sig.Recv() != nil {
+		if !c.isVerifiedDataType(sig.Recv().Type()) {
+			return loader.Boundary{}, false
+		}
+		modes = append(modes, loader.ArgData)
+	}
 	nParams := sig.Params().Len()
-	modes := make([]loader.ArgMode, 0, nParams)
 	for i := 0; i < nParams; i++ {
 		pt := types.Unalias(sig.Params().At(i).Type())
 		if sig.Variadic() && i == nParams-1 {
@@ -85,19 +103,26 @@ func (c *checker) inferPureBoundary(pkgPath string, fn *types.Func) (loader.Boun
 		}
 		modes = append(modes, loader.ArgData)
 	}
-	ret := loader.RetNone
-	if sig.Results().Len() == 1 && c.isVerifiedDataType(sig.Results().At(0).Type()) {
-		ret = loader.RetData
+	var rets []loader.RetMode
+	for i := 0; i < sig.Results().Len(); i++ {
+		rt := sig.Results().At(i).Type()
+		if isErrorType(rt) {
+			rets = append(rets, loader.RetError)
+		} else if c.isVerifiedDataType(rt) {
+			rets = append(rets, loader.RetData)
+		} else {
+			return loader.Boundary{}, false
+		}
 	}
 	return loader.Boundary{
-		ID:         loader.BoundaryID(pkgPath, fn.Name()),
+		ID:         loader.BoundaryID(pkgPath, symbol),
 		Package:    pkgPath,
-		Symbol:     fn.Name(),
+		Symbol:     symbol,
 		Args:       modes,
 		Variadic:   sig.Variadic(),
-		Return:     ret,
+		Returns:    rets,
 		AllowSpawn: false,
-		Inferred:   true,
+		Source:     "inferred",
 	}, true
 }
 
@@ -117,61 +142,99 @@ func contractArgMode(b loader.Boundary, idx int) (loader.ArgMode, bool) {
 	return b.Args[len(b.Args)-1], true
 }
 
-func (c *checker) invokeExternal(call *ast.CallExpr, fn *types.Func, spawn, result bool) {
+func retModeMatchesRole(m loader.RetMode, r Role) bool {
+	switch m {
+	case loader.RetData, loader.RetError:
+		return r == Value
+	case loader.RetFreshHandle, loader.RetFallibleHandle:
+		return r == Private
+	case loader.RetFreshChannel, loader.RetFallibleChannel, loader.RetFreshShared, loader.RetFallibleShared:
+		return r == Channel
+	}
+	return false
+}
+
+// invokeExternal validates an external package function or external opaque-type method call.
+// If recvExpr is non-nil, it is prepended as argument 0 and symbol is "Type.Method".
+// dsts is nil for statement/go/defer calls, or the LHS targets (nil element = `_` discard).
+func (c *checker) invokeExternal(call *ast.CallExpr, pkgPath, symbol string, fn *types.Func, recvExpr ast.Expr, spawn bool, dsts []types.Object) loader.Boundary {
 	if call.Ellipsis.IsValid() {
 		c.reject(call, "S12", "variadic expansion is not supported")
 	}
-	pkgPath := fn.Pkg().Path()
-	key := loader.BoundaryKey{Package: pkgPath, Symbol: fn.Name()}
+	key := loader.BoundaryKey{Package: pkgPath, Symbol: symbol}
 	contract, ok := c.prog.ExplicitBoundaries[key]
 	if !ok {
-		inferred, pure := c.inferPureBoundary(pkgPath, fn)
+		inferred, pure := c.inferPureBoundary(pkgPath, symbol, fn)
 		if !pure {
-			c.reject(call, "S20", "external call "+pkgPath+"."+fn.Name()+" requires an explicit boundary contract")
+			c.reject(call, "S20", "external call "+pkgPath+"."+symbol+" requires an explicit boundary contract")
 		}
 		contract = inferred
 	}
-	sig := fn.Type().(*types.Signature)
+
+	allArgs := make([]ast.Expr, 0, len(call.Args)+1)
+	if recvExpr != nil {
+		allArgs = append(allArgs, recvExpr)
+	}
+	allArgs = append(allArgs, call.Args...)
+
 	if !contract.Variadic {
-		if len(call.Args) != len(contract.Args) {
+		if len(allArgs) != len(contract.Args) {
 			c.reject(call, "S20", "external call argument count does not match boundary contract")
 		}
-	} else if len(call.Args) < len(contract.Args)-1 {
+	} else if len(allArgs) < len(contract.Args)-1 {
 		c.reject(call, "S20", "external call has fewer arguments than required by boundary contract")
 	}
 	if spawn && !contract.AllowSpawn {
-		c.reject(call, "S20", "launching external call "+pkgPath+"."+fn.Name()+" requires allow_spawn in boundary contract")
+		c.reject(call, "S20", "launching external call "+pkgPath+"."+symbol+" requires allow_spawn in boundary contract")
 	}
 
+	sig := fn.Type().(*types.Signature)
 	ext := ExternalCall{
 		Site:       int(call.Pos()),
 		BoundaryID: contract.ID,
 		Package:    pkgPath,
-		Symbol:     fn.Name(),
+		Symbol:     symbol,
 		Spawn:      spawn,
 	}
 
-	for j, arg := range call.Args {
+	for j, arg := range allArgs {
 		mode, ok := contractArgMode(contract, j)
 		if !ok {
 			c.reject(arg, "S20", "argument exceeds boundary contract arity")
 		}
-		argType := types.Unalias(c.info.TypeOf(arg))
+		if mode == loader.ArgCallback {
+			cbFn := c.resolveCallback(arg)
+			cbSig := signatureOf(c.prog, cbFn)
+			ext.Arguments = append(ext.Arguments, Callback)
+			ext.Callbacks = append(ext.Callbacks, cbSig)
+			continue
+		}
+		paramIdx := j
+		if recvExpr != nil {
+			paramIdx = j - 1
+		}
+		var paramType types.Type
+		if paramIdx >= 0 {
+			if sig.Variadic() && paramIdx >= sig.Params().Len()-1 {
+				paramType = types.Unalias(sig.Params().At(sig.Params().Len() - 1).Type().(*types.Slice).Elem())
+			} else if paramIdx < sig.Params().Len() {
+				paramType = types.Unalias(sig.Params().At(paramIdx).Type())
+			}
+		}
+		argType := c.info.TypeOf(arg)
+		if c.isNilIdent(arg) && paramType != nil && isErrorType(paramType) {
+			argType = paramType
+		}
 		if !c.isVerifiedType(argType) {
 			c.reject(arg, "S20", "argument type cannot cross the trust boundary")
 		}
-		r := role(argType)
+		r := roleOf(c.prog, argType)
 		ext.Arguments = append(ext.Arguments, r)
-		c.expr(arg)
+		c.exprExpect(arg, paramType)
 
-		// Check parameter type compatibility for empty interface (any): never pass handles through any.
-		var paramType types.Type
-		if sig.Variadic() && j >= sig.Params().Len()-1 {
-			paramType = types.Unalias(sig.Params().At(sig.Params().Len() - 1).Type().(*types.Slice).Elem())
-		} else if j < sig.Params().Len() {
-			paramType = types.Unalias(sig.Params().At(j).Type())
-		}
-		if paramType != nil && isAnyInterface(paramType) && r != Value {
+		// Parameter type check for empty interface (any): handles cannot be boxed into `any`
+		// unless explicitly contracted as borrow or read (e.g. json.Marshal / json.Unmarshal / Rows.Scan).
+		if paramType != nil && isAnyInterface(paramType) && r != Value && mode != loader.ArgBorrow && mode != loader.ArgRead {
 			c.reject(arg, "S20", "handles cannot be boxed into any across the trust boundary")
 		}
 
@@ -180,80 +243,129 @@ func (c *checker) invokeExternal(call *ast.CallExpr, fn *types.Func, spawn, resu
 			if r != Value {
 				c.reject(arg, "S20", "boundary contract requires pure data argument (got handle)")
 			}
+		case loader.ArgRead:
+			if r != Value && r != Private {
+				c.reject(arg, "S20", "boundary contract read mode requires data or private handle")
+			}
+			if r == Private {
+				if spawn {
+					c.reject(arg, "S14", "private references cannot cross a goroutine boundary")
+				}
+				v := c.variable(arg)
+				c.emit(".atom (.alias " + c.reg(v) + " " + temporary(c.prog, v, arg.Pos()) + ")")
+			}
 		case loader.ArgBorrow:
 			if r != Private {
-				c.reject(arg, "S20", "boundary contract borrow mode requires a private handle")
+				c.reject(arg, "S20", "boundary contract borrow mode requires a private or confined handle")
 			}
 			if spawn {
 				c.reject(arg, "S14", "private references cannot cross a goroutine boundary")
 			}
 			v := c.variable(arg)
-			c.emit(".atom (.alias " + reg(v) + " " + temporary(v, arg.Pos()) + ")")
-		case loader.ArgChannel:
+			c.emit(".atom (.alias " + c.reg(v) + " " + temporary(c.prog, v, arg.Pos()) + ")")
+		case loader.ArgChannel, loader.ArgShared:
 			if r != Channel {
-				c.reject(arg, "S20", "boundary contract channel mode requires a data channel")
+				c.reject(arg, "S20", "boundary contract requires a channel or shared opaque handle")
 			}
 			v := c.variable(arg)
 			if spawn {
 				c.transfer(v, arg.Pos())
 			} else {
-				c.emit(".atom (.alias " + reg(v) + " " + temporary(v, arg.Pos()) + ")")
+				c.emit(".atom (.alias " + c.reg(v) + " " + temporary(c.prog, v, arg.Pos()) + ")")
 			}
 		default:
 			c.reject(arg, "S20", "unsupported boundary argument mode")
 		}
 	}
 
-	if result {
-		if sig.Results().Len() != 1 {
-			c.reject(call, "S20", "external call used as value must return a single result")
+	if len(dsts) > 0 {
+		if sig.Results().Len() != len(dsts) {
+			c.reject(call, "S13", "external call result count does not match assignment")
 		}
-		retType := types.Unalias(sig.Results().At(0).Type())
-		if !c.isVerifiedType(retType) {
-			c.reject(call, "S20", "external return type is outside the verified type grammar")
+		if len(contract.Returns) != len(dsts) {
+			c.reject(call, "S20", "external call result count does not match boundary contract")
 		}
-		rr := role(retType)
-		switch rr {
-		case Value:
-			if contract.Return != loader.RetData {
-				c.reject(call, "S20", "boundary contract must declare return: data for "+pkgPath+"."+fn.Name())
+		retRoles := make([]Role, len(dsts))
+		for i, dst := range dsts {
+			retType := sig.Results().At(i).Type()
+			if !c.isVerifiedType(retType) {
+				c.reject(call, "S20", "external return type is outside the verified type grammar")
 			}
-		case Private:
-			if contract.Return != loader.RetFreshHandle {
-				c.reject(call, "S20", "external handle return requires explicit return: fresh_handle boundary contract")
+			if dst == nil {
+				retRoles[i] = Value
+				continue
 			}
-		case Channel:
-			if contract.Return != loader.RetFreshChannel {
-				c.reject(call, "S20", "external channel return requires explicit return: fresh_channel boundary contract")
+			rr := roleOf(c.prog, dst.Type())
+			if !retModeMatchesRole(contract.Returns[i], rr) {
+				c.reject(call, "S20", "external return role does not match boundary contract for "+pkgPath+"."+symbol)
 			}
+			retRoles[i] = rr
 		}
-		ext.ReturnRole = &rr
+		ext.ReturnRoles = retRoles
 	}
 
 	c.usedBoundaries[key] = contract
 	c.result.ExternalCalls = append(c.result.ExternalCalls, ext)
+	return contract
+}
+
+func (c *checker) resolveCallback(arg ast.Expr) *types.Func {
+	c.visited[un(arg)] = true
+	switch n := un(arg).(type) {
+	case *ast.Ident:
+		fn, ok := c.info.Uses[n].(*types.Func)
+		if !ok || !c.isInternalPkg(fn.Pkg()) || fn.Type().(*types.Signature).Recv() != nil {
+			c.reject(arg, "S20", "callback argument must be a top-level verified internal function")
+		}
+		return fn
+	case *ast.SelectorExpr:
+		c.visited[n] = true
+		pkgID, ok := un(n.X).(*ast.Ident)
+		if !ok {
+			c.reject(arg, "S20", "callback argument must be a top-level verified internal function (no bound methods)")
+		}
+		if _, ok := c.info.Uses[pkgID].(*types.PkgName); !ok {
+			c.reject(arg, "S20", "callback argument must be a top-level verified internal function (no bound methods)")
+		}
+		fn, ok := c.info.Uses[n.Sel].(*types.Func)
+		if !ok || !c.isInternalPkg(fn.Pkg()) {
+			c.reject(arg, "S20", "callback argument must be a top-level verified internal function")
+		}
+		return fn
+	default:
+		c.reject(arg, "S20", "closures cannot be passed as callbacks; use a top-level verified function")
+		return nil
+	}
 }
 
 func (c *checker) finalizeBoundaries() {
-	if len(c.usedBoundaries) == 0 && len(c.prog.ExplicitBoundaries) == 0 {
-		return
-	}
-	merged := make(map[loader.BoundaryKey]loader.Boundary, len(c.usedBoundaries)+len(c.prog.ExplicitBoundaries))
-	for k, b := range c.prog.ExplicitBoundaries {
-		merged[k] = b
-	}
-	for k, b := range c.usedBoundaries {
-		merged[k] = b
-	}
-	out := make([]loader.Boundary, 0, len(merged))
-	for _, b := range merged {
-		out = append(out, b)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Package != out[j].Package {
-			return out[i].Package < out[j].Package
+	if len(c.usedBoundaries) > 0 {
+		out := make([]loader.Boundary, 0, len(c.usedBoundaries))
+		for _, b := range c.usedBoundaries {
+			out = append(out, b)
 		}
-		return out[i].Symbol < out[j].Symbol
-	})
-	c.result.Boundaries = out
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].Package != out[j].Package {
+				return out[i].Package < out[j].Package
+			}
+			return out[i].Symbol < out[j].Symbol
+		})
+		c.result.Boundaries = out
+	}
+	if len(c.usedOpaques) > 0 {
+		out := make([]loader.OpaqueType, 0, len(c.usedOpaques))
+		for _, o := range c.usedOpaques {
+			out = append(out, o)
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].Package != out[j].Package {
+				return out[i].Package < out[j].Package
+			}
+			if out[i].Name != out[j].Name {
+				return out[i].Name < out[j].Name
+			}
+			return !out[i].Pointer && out[j].Pointer
+		})
+		c.result.OpaqueTypes = out
+	}
 }

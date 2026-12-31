@@ -5,7 +5,7 @@
 [![Go 1.26](https://img.shields.io/badge/Go-1.26-007d9c)](go.mod)
 [![Lean 4.14.0](https://img.shields.io/badge/Lean-4.14.0-354d61)](formal/lean/lean-toolchain)
 
-**golemm checks a small, concurrent subset of Go and emits a certificate you can replay with Lean.** It works on ordinary `.go` files. Checking a package never runs the program.
+**golemm checks a practical, concurrent subset of Go and emits a certificate you can replay with Lean.** It works on ordinary `.go` files—including `main` apps and library packages. Checking a package never runs the program.
 
 [Language reference](docs/subset.md) · [What the proof covers](docs/verification.md) · [Research](docs/research/README.md) · [Português](docs/research/subset.pt-BR.md)
 
@@ -82,11 +82,11 @@ Automation should require successful completion of the exact `check` or `verify`
 
 ## Scope and guarantees
 
-**Experimental, profile 0.2.** The checker verifies the `main` package together with all internal packages of the same Go module, while allowing explicit imports of the Go standard library and third-party modules across a verified trust boundary. Local mutation, recursion, arrays, structs, maps, slices, channels, direct goroutine launches and external boundary contracts are supported under the [20 rules](docs/subset.md). External package implementations are not analyzed; instead, calls across the boundary are checked against explicit or pure-data contracts (`S20`) and recorded in the certificate.
+**Experimental, profile 0.3.** The checker verifies `main` applications and non-`main` library packages together with all transitively imported internal packages of the same Go module, while allowing imports of the Go standard library and third-party modules across a verified trust boundary. It ships with an audited stdlib contract registry (`net/http`, `encoding/json`, `database/sql`, `context`, `log/slog`, `os`, `flag`, `io`, `bufio`, `bytes`, `strings`, `fmt`, `sort`, `strconv`, `time`, `errors`, `regexp`, `crypto/sha256`, `encoding/hex`) and supports core Go production idioms—methods, multi-return `(T, error)`, fallible-handle error guards, `defer`, `switch`, `select`, `for range` (slices, arrays, strings, maps, channels, integers), directional channels, floats, shifts, `byte`/`rune`, `iota`, struct tags, `copy`/`delete`/`close`/`clear` and top-level verified callbacks—under the [20 rules](docs/subset.md). External package implementations are not analyzed; calls across the boundary are checked against built-in stdlib contracts, implicit pure-data contracts or explicit manifest contracts (`S20`) and recorded in the certificate.
 
-The [Lean theorems](formal/lean/Golemm/Frontend.lean) cover data races, memory corruption, nil dereferences, use-after-free, double-free and invalid accesses **in the formal effect model**, and formally validate the front-end lowering from the serialized Go-subset AST (`Frontend.lean`, `translation_valid`) against the function plans, call table and external boundary calls emitted by the Go analyzer. Any omitted goroutine launch, dropped dereference, unguarded access or uncontracted external boundary call is rejected by the Lean kernel. Syntactic serialization, Go compiler/runtime contracts, external dependencies honoring their recorded boundary contracts, and building the exact verified sources remain trust assumptions.
+The [22 audited Lean theorems](formal/lean/Golemm/Frontend.lean) cover data races, memory corruption, nil dereferences, use-after-free, double-free and invalid accesses **in the formal effect model**, and formally validate the front-end lowering from the serialized Go-subset AST (`Frontend.lean`, `translation_valid`) against the function plans, call table and external boundary calls emitted by the Go analyzer. Fallible-handle activation, `defer` recording, verified callbacks and concurrency confinement are checked inside the Lean kernel (`--trust=0 -DwarningAsError=true`). Syntactic serialization, Go compiler/runtime contracts, external dependencies honoring their recorded boundary contracts, and building the exact verified sources remain trust assumptions.
 
-Blocking forever, running out of memory, integer overflow and incorrect results are outside the six properties. See the [verification boundary](docs/verification.md) before relying on a result.
+Deadlocks, double-closing a channel, running out of memory, integer overflow and business-logic bugs are outside the six properties. See the [verification boundary](docs/verification.md) before relying on a result.
 
 ## Reproduce the checks
 

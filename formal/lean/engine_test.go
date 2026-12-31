@@ -31,6 +31,8 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	// Valid baseline: func f(p *int) {} with matching frontend AST.
 	sig := check.Signature{ID: 1, Parameters: []check.Role{check.Private}}
 	regP := "⟨0,2,⟨.cell,(.atom 2)⟩⟩"
+	regF := "⟨1,2,⟨.cell,(.atom 1000001)⟩⟩"
+	regErr := "⟨2,2,⟨.integer,(.atom 99)⟩⟩"
 	validPlan := "(.atom (.fresh " + regP + "))"
 	validAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],.nil⟩],[]⟩"
 
@@ -41,7 +43,7 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	}
 
 	// Adversarial mutation 1: analyzer falsely drops Spawn=true on a go f(p) statement.
-	// The independent frontend AST still records (.goCall ...), so Lean must reject!
+	// The independent frontend AST still records (.goCall ...), so Lean must reject.
 	goAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.goCall ⟨1,[1],false⟩ [⟨(.varRead " + regP + "),10⟩]) .nil)⟩],[]⟩"
 	eSpoofedSync := check.Evidence{
 		Functions: []check.Function{{Name: "f", Signature: sig, Plan: validPlan}},
@@ -63,7 +65,7 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 
 	// Adversarial mutation 3: external call in AST tries to pass a private handle across `go`
 	// even if a corrupted boundary declares allowSpawn = true.
-	goExtAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.goExtCall 77 [⟨(.varRead " + regP + "),20⟩]) .nil)⟩],[⟨77,[.borrow],false,.none,true⟩]⟩"
+	goExtAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.goExtCall 77 [⟨(.varRead " + regP + "),20⟩]) .nil)⟩],[⟨77,[.borrow],false,[],true⟩]⟩"
 	eGoExt := check.Evidence{
 		Functions: []check.Function{{Name: "f", Signature: sig, Plan: "(.seq (.atom (.fresh " + regP + ")) (.atom (.alias " + regP + " ⟨20,2,⟨.cell,(.atom 2)⟩⟩)))"}},
 		ExternalCalls: []check.ExternalCall{{
@@ -77,11 +79,76 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	}
 
 	// Adversarial mutation 4: analyzer silently drops an external call from ExternalCalls.
-	extAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.extCallStmt 55 [⟨.zeroLit,30⟩]) .nil)⟩],[⟨55,[.data],false,.none,false⟩]⟩"
+	extAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.extCallStmt 55 [⟨.zeroLit,30⟩]) .nil)⟩],[⟨55,[.data],false,[],false⟩]⟩"
 	eOmittedExt := check.Evidence{
 		Functions: []check.Function{{Name: "f", Signature: check.Signature{ID: 1}, Plan: ".done"}},
 	}
 	if Replay(ctx, eOmittedExt, frontend.Artifact{LeanSProg: extAST}) == nil {
 		t.Fatal("kernel accepted evidence that omitted an external call present in AST")
+	}
+
+	// Adversarial mutation 5: fallible handle used before err == nil check.
+	// Lean derives fallible status directly from Boundary 88 (.fallibleHandle, .errVal),
+	// so even if a rogue analyzer forges (.fresh regF) immediately, Lean must reject.
+	fallibleAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.multiAssign [some " + regF + ",some " + regErr + "] (.extCall 88 [⟨.zeroLit,10⟩])) (.cons (.deferExtCall 89 [⟨(.varRead " + regF + "),20⟩]) .nil))⟩],[⟨88,[.data],false,[.fallibleHandle,.errVal],false⟩,⟨89,[.borrow],false,[.errVal],false⟩]⟩"
+	eForgedFallible := check.Evidence{
+		Functions: []check.Function{{
+			Name:      "f",
+			Signature: check.Signature{ID: 1},
+			Plan:      "(.seq (.atom (.fresh " + regF + ")) (.seq (.atom (.fresh " + regErr + ")) (.atom (.alias " + regF + " ⟨9223372036854775828,2,⟨.cell,(.atom 1000001)⟩⟩))))",
+		}},
+		ExternalCalls: []check.ExternalCall{
+			{BoundaryID: 88, Arguments: []check.Role{check.Value}, ReturnRoles: []check.Role{check.Private, check.Value}},
+			{BoundaryID: 89, Arguments: []check.Role{check.Private}},
+		},
+	}
+	if Replay(ctx, eForgedFallible, frontend.Artifact{LeanSProg: fallibleAST}) == nil {
+		t.Fatal("kernel accepted fallible handle used before err == nil guard")
+	}
+
+	// Adversarial mutation 6: callback passed to external boundary is not a verified internal function.
+	cbAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.extCallStmt 90 [⟨(.funcRef ⟨99,[],false⟩),10⟩]) .nil)⟩],[⟨90,[.callback],false,[],false⟩]⟩"
+	eBadCB := check.Evidence{
+		Functions: []check.Function{{Name: "f", Signature: check.Signature{ID: 1}, Plan: ".done"}},
+		ExternalCalls: []check.ExternalCall{{
+			BoundaryID: 90,
+			Arguments:  []check.Role{check.Callback},
+			Callbacks:  []check.Signature{{ID: 99}},
+		}},
+	}
+	if Replay(ctx, eBadCB, frontend.Artifact{LeanSProg: cbAST}) == nil {
+		t.Fatal("kernel accepted unverified callback signature at external boundary")
+	}
+
+	// Adversarial mutation 7: analyzer silently drops a deferExtCall from ExternalCalls.
+	deferExtAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.deferExtCall 55 [⟨.zeroLit,30⟩]) .nil)⟩],[⟨55,[.data],false,[],false⟩]⟩"
+	eOmittedDeferExt := check.Evidence{
+		Functions: []check.Function{{Name: "f", Signature: check.Signature{ID: 1}, Plan: ".done"}},
+	}
+	if Replay(ctx, eOmittedDeferExt, frontend.Artifact{LeanSProg: deferExtAST}) == nil {
+		t.Fatal("kernel accepted evidence that omitted a deferred external call")
+	}
+
+	// Adversarial mutation 8: err.Error() called on an uninitialized/unproven error variable.
+	errMsgAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.varInit " + regErr + " (.pure (.errMsg " + regErr + "))) .nil)⟩],[]⟩"
+	eBadErrMsg := check.Evidence{
+		Functions: []check.Function{{Name: "f", Signature: check.Signature{ID: 1}, Plan: "(.atom (.fresh " + regErr + "))"}},
+	}
+	if Replay(ctx, eBadErrMsg, frontend.Artifact{LeanSProg: errMsgAST}) == nil {
+		t.Fatal("kernel accepted unguarded err.Error() access")
+	}
+
+	// Adversarial mutation 9: ArgMode.read private handle crossing `go` boundary.
+	goReadAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.goExtCall 78 [⟨(.varRead " + regP + "),20⟩]) .nil)⟩],[⟨78,[.read],false,[],true⟩]⟩"
+	eGoRead := check.Evidence{
+		Functions: []check.Function{{Name: "f", Signature: sig, Plan: "(.seq (.atom (.fresh " + regP + ")) (.atom (.alias " + regP + " ⟨9223372036854775828,2,⟨.cell,(.atom 2)⟩⟩)))"}},
+		ExternalCalls: []check.ExternalCall{{
+			BoundaryID: 78,
+			Arguments:  []check.Role{check.Private},
+			Spawn:      true,
+		}},
+	}
+	if Replay(ctx, eGoRead, frontend.Artifact{LeanSProg: goReadAST}) == nil {
+		t.Fatal("kernel accepted read-mode private handle crossing go boundary")
 	}
 }

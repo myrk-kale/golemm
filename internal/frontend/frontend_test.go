@@ -16,19 +16,39 @@ func TestBuildDeterministicAndPreservesSyntax(t *testing.T) {
 
 import (
 	"fmt"
+	"net/http"
+	"os"
 	"strings"
 )
 
-func worker(n int, out chan int) {
+func handleRoot(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+}
+
+func worker(n int, out chan<- int) {
 	out <- n + 1
+	close(out)
 }
 
 func main() {
 	out := make(chan int, 1)
 	go worker(1, out)
-	v := <-out
-	s := strings.Repeat("x", v)
-	fmt.Println(s)
+	for v := range out {
+		switch v {
+		case 2:
+			s := strings.Repeat("x", v)
+			fmt.Println(s)
+		default:
+		}
+	}
+	f, err := os.Open("demo.txt")
+	if err != nil {
+		fmt.Println(err.Error())
+		return
+	}
+	defer f.Close()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", handleRoot)
 }
 `
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o600); err != nil {
@@ -51,7 +71,20 @@ func main() {
 	}
 	repeatID := strconv.Itoa(loader.BoundaryID("strings", "Repeat"))
 	printlnID := strconv.Itoa(loader.BoundaryID("fmt", "Println"))
-	for _, want := range []string{".goCall", ".extCall " + repeatID, ".extCallStmt " + printlnID} {
+	openID := strconv.Itoa(loader.BoundaryID("os", "Open"))
+	closeID := strconv.Itoa(loader.BoundaryID("os", "File.Close"))
+	for _, want := range []string{
+		".goCall",
+		".closeChan",
+		".rangeLoop",
+		".switchStmt",
+		".extCall " + repeatID,
+		".extCallStmt " + printlnID,
+		".extCall " + openID,
+		".deferExtCall " + closeID,
+		".errMsg",
+		".funcRef",
+	} {
 		if !strings.Contains(first.LeanSProg, want) {
 			t.Fatalf("expected %q in Lean AST:\n%s", want, first.LeanSProg)
 		}
