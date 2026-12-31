@@ -5,21 +5,27 @@ namespace Golemm.Frontend
 inductive SBinOp where
   | other
   | divNonZero
+  | divVar
   | divUnchecked
   | leq
   | lss
+  | geq
+  | gtr
   | eql
   | neq
   | land
   deriving DecidableEq, Repr
 
+mutual
 inductive SExpr where
   | zeroLit
+  | oneLit
   | constVal
   | nilErr
   | varRead (r : Reg)
   | errMsg (errReg : Reg)
   | funcRef (sig : Replay.Signature)
+  | methodCallback (recv : Reg) (sitePos : Nat) (sig : Replay.Signature)
   | unary (x : SExpr)
   | convert (x : SExpr)
   | binary (op : SBinOp) (x y : SExpr)
@@ -27,25 +33,32 @@ inductive SExpr where
   | capOf (r : Reg)
   | deref (p : Reg) (path : Path)
   | fieldRead (r : Reg) (path : Path)
+  | fieldHandle (r : Reg) (sitePos : Nat) (role : Nat)
   | indexConst (a : Reg) (j : Nat) (path : Path)
+  | indexZero (a : Reg) (path : Path)
   | indexVar (a i : Reg) (path : Path)
   | mapLookup (m : Reg) (keyTag : Nat) (key : SExpr) (path : Path)
   | structNil
   | structCons (head tail : SExpr)
-  deriving DecidableEq, Repr
+  | structLit (role : Nat) (fields : SArgs)
+  | sliceLit (elems : SArgs)
+  | mapLit (entries : SArgs)
+  | callExpr (callee : Replay.Signature) (args : SArgs) (retRole : Nat)
+  | extCallExpr (boundaryId : Nat) (args : SArgs) (retRole : Nat)
+  | allocExpr (args : SExpr) (role : Nat)
+
+inductive SArgs where
+  | nil
+  | cons (expr : SExpr) (sitePos : Nat) (tail : SArgs)
+end
 
 inductive SLVal where
   | varField (r : Reg) (path : Path)
   | deref (p : Reg) (path : Path)
   | indexConst (a : Reg) (j : Nat) (path : Path)
+  | indexZero (a : Reg) (path : Path)
   | indexVar (a i : Reg) (path : Path)
   | mapEntry (m : Reg) (keyTag : Nat) (key : SExpr) (path : Path)
-  deriving DecidableEq, Repr
-
-structure SArg where
-  expr : SExpr
-  sitePos : Nat
-  deriving DecidableEq, Repr
 
 inductive ArgMode where
   | data
@@ -90,14 +103,13 @@ inductive SRhs where
   | allocMake (args : SExpr)
   | bytesFromString (e : SExpr)
   | stringFromBytes (src : Reg) (sitePos : Nat)
-  | copySlice (dst : Reg) (dstPos : Nat) (src : SArg)
+  | copySlice (dst : Reg) (dstPos : Nat) (srcExpr : SExpr) (srcPos : Nat)
   | append (src : Reg) (elems : SExpr)
   | recv (ch : Reg)
   | recvOk (ch : Reg)
   | mapLookupOk (m : Reg) (keyTag : Nat) (key : SExpr)
-  | call (callee : Replay.Signature) (args : List SArg)
-  | extCall (boundaryId : Nat) (args : List SArg)
-  deriving DecidableEq, Repr
+  | call (callee : Replay.Signature) (args : SArgs)
+  | extCall (boundaryId : Nat) (args : SArgs)
 
 inductive SStmt where
   | nil
@@ -108,6 +120,7 @@ inductive SStmt where
   | assignVar (dst : Reg) (rhs : SRhs)
   | multiAssign (dsts : List (Option Reg)) (rhs : SRhs)
   | assignLVal (lhs : SLVal) (rhs : SExpr)
+  | assignFieldHandle (dst : Reg) (dstPos : Nat) (valExpr : SExpr) (valPos : Nat)
   | compound (dst : Reg) (rhs : SExpr)
   | compoundLVal (lhs : SLVal) (rhs : SExpr)
   | incDec (dst : Reg)
@@ -115,15 +128,17 @@ inductive SStmt where
   | deleteMap (m : Reg) (keyTag : Nat) (key : SExpr)
   | closeChan (ch : Reg)
   | clearCol (src : Reg) (sitePos : Nat)
-  | copyStmt (dst : Reg) (dstPos : Nat) (src : SArg)
-  | callStmt (callee : Replay.Signature) (args : List SArg)
-  | goCall (callee : Replay.Signature) (args : List SArg)
-  | deferCall (callee : Replay.Signature) (args : List SArg)
-  | extCallStmt (boundaryId : Nat) (args : List SArg)
-  | goExtCall (boundaryId : Nat) (args : List SArg)
-  | deferExtCall (boundaryId : Nat) (args : List SArg)
+  | copyStmt (dst : Reg) (dstPos : Nat) (srcExpr : SExpr) (srcPos : Nat)
+  | callStmt (callee : Replay.Signature) (args : SArgs)
+  | goCall (callee : Replay.Signature) (args : SArgs)
+  | deferCall (callee : Replay.Signature) (args : SArgs)
+  | extCallStmt (boundaryId : Nat) (args : SArgs)
+  | goExtCall (boundaryId : Nat) (args : SArgs)
+  | deferExtCall (boundaryId : Nat) (args : SArgs)
   | send (ch : Reg) (val : SExpr)
   | ret (vals : SExpr)
+  | retCall (callee : Replay.Signature) (args : SArgs)
+  | retExtCall (boundaryId : Nat) (args : SArgs) (retRoles : List Nat)
   | ifElse (cond : SExpr) (thenB elseB : SStmt)
   | switchStmt (tag : Option SExpr) (cases : SStmt)
   | caseBranch (conds : Option SExpr) (body next : SStmt)
@@ -137,19 +152,21 @@ inductive SStmt where
   | selectDefault (body next : SStmt)
   | breakStmt
   | continueStmt
-  deriving DecidableEq, Repr
+
+def SStmt.isNil : SStmt → Bool
+  | .nil => true
+  | _ => false
 
 structure SFunc where
   sig : Replay.Signature
   params : List Reg
   body : SStmt
-  deriving DecidableEq, Repr
 
 structure SProg where
   funcs : List SFunc
   boundaries : List Boundary
-  deriving DecidableEq, Repr
 
+def zeroOffset : Nat := 4611686018427387904
 def tempOffset : Nat := 9223372036854775808
 
 def kindRole : Kind → Nat
@@ -160,14 +177,34 @@ def kindRole : Kind → Nat
 def exprRole : SExpr → Nat
   | .varRead r => kindRole r.ty.kind
   | .funcRef _ => 3
+  | .methodCallback _ _ _ => 3
+  | .fieldHandle _ _ role => role
+  | .structLit role _ => role
+  | .sliceLit _ => 1
+  | .mapLit _ => 1
+  | .callExpr _ _ retRole => retRole
+  | .extCallExpr _ _ retRole => retRole
+  | .allocExpr _ role => role
   | _ => 0
 
-def argCallbacks : List SArg → List Replay.Signature
-  | [] => []
-  | a :: as =>
-    match a.expr with
-    | .funcRef sig => sig :: argCallbacks as
-    | _ => argCallbacks as
+def argsRoles : SArgs → List Nat
+  | .nil => []
+  | .cons e _ rest => exprRole e :: argsRoles rest
+
+def argCallbacks : SArgs → List Replay.Signature
+  | .nil => []
+  | .cons e _ rest =>
+    match e with
+    | .funcRef sig => sig :: argCallbacks rest
+    | .methodCallback _ _ sig => sig :: argCallbacks rest
+    | _ => argCallbacks rest
+
+def argsAllRole (p : Nat → Bool) : SArgs → Bool
+  | .nil => true
+  | .cons e _ rest => p (exprRole e) && argsAllRole p rest
+
+def zeroReg (a : Reg) : Reg :=
+  ⟨a.thread, a.name + zeroOffset, ⟨.integer, .atom 2⟩⟩
 
 def tempReg (v : Reg) (pos : Nat) : Reg :=
   ⟨0, pos + tempOffset, v.ty⟩
@@ -191,16 +228,60 @@ def boundaryFallible (bs : List Boundary) (bid : Nat) : Option (Nat × Nat) :=
     | some hi, some ei => some (hi, ei)
     | _, _ => none
 
+def boundaryHasFallible (bs : List Boundary) (bid : Nat) : Bool :=
+  match bs.find? (fun b => b.id == bid) with
+  | none => true
+  | some b => b.retModes.any isFallibleRet
+
+def recognizeLowerZero : SExpr → Option Reg
+  | .binary .leq .zeroLit (.varRead i) => some i
+  | .binary .geq (.varRead i) .zeroLit => some i
+  | _ => none
+
 def recognizeUpper : SExpr → Option (Reg × Reg)
   | .binary .lss (.varRead i) (.lenOf a) =>
+    if i.ty.kind == .integer && Replay.seqKind a.ty.kind then some (i, a) else none
+  | .binary .gtr (.lenOf a) (.varRead i) =>
     if i.ty.kind == .integer && Replay.seqKind a.ty.kind then some (i, a) else none
   | _ => none
 
 def recognizeGuard : SExpr → Option (Reg × Reg)
-  | .binary .land (.binary .leq .zeroLit (.varRead i)) rhs =>
-    match recognizeUpper rhs with
-    | some (i', a) => if i == i' then some (i, a) else none
-    | none => none
+  | .binary .land lhs rhs =>
+    match recognizeLowerZero lhs, recognizeUpper rhs with
+    | some i, some (i', a) => if i == i' then some (i, a) else none
+    | _, _ =>
+      match recognizeUpper lhs, recognizeLowerZero rhs with
+      | some (i, a), some i' => if i == i' then some (i, a) else none
+      | _, _ => none
+  | _ => none
+
+def recognizeNonEmpty : SExpr → Option Reg
+  | .binary .gtr (.lenOf a) .zeroLit => if Replay.seqKind a.ty.kind then some a else none
+  | .binary .lss .zeroLit (.lenOf a) => if Replay.seqKind a.ty.kind then some a else none
+  | .binary .geq (.lenOf a) .oneLit => if Replay.seqKind a.ty.kind then some a else none
+  | .binary .leq .oneLit (.lenOf a) => if Replay.seqKind a.ty.kind then some a else none
+  | .binary .neq (.lenOf a) .zeroLit => if Replay.seqKind a.ty.kind then some a else none
+  | .binary .neq .zeroLit (.lenOf a) => if Replay.seqKind a.ty.kind then some a else none
+  | _ => none
+
+def recognizeIsEmpty : SExpr → Option Reg
+  | .binary .eql (.lenOf a) .zeroLit => if Replay.seqKind a.ty.kind then some a else none
+  | .binary .eql .zeroLit (.lenOf a) => if Replay.seqKind a.ty.kind then some a else none
+  | .binary .leq (.lenOf a) .zeroLit => if Replay.seqKind a.ty.kind then some a else none
+  | .binary .lss (.lenOf a) .oneLit => if Replay.seqKind a.ty.kind then some a else none
+  | _ => none
+
+def recognizeNonZero : SExpr → Option Reg
+  | .binary .neq (.varRead x) .zeroLit | .binary .neq .zeroLit (.varRead x)
+  | .binary .gtr (.varRead x) .zeroLit | .binary .lss .zeroLit (.varRead x)
+  | .binary .lss (.varRead x) .zeroLit | .binary .gtr .zeroLit (.varRead x)
+  | .binary .geq (.varRead x) .oneLit  | .binary .leq .oneLit (.varRead x) =>
+    if !Replay.refKind x.ty.kind then some x else none
+  | _ => none
+
+def recognizeIsZero : SExpr → Option Reg
+  | .binary .eql (.varRead x) .zeroLit | .binary .eql .zeroLit (.varRead x) =>
+    if !Replay.refKind x.ty.kind then some x else none
   | _ => none
 
 def recognizeErrNonNil : SExpr → Option Reg
@@ -214,7 +295,7 @@ def recognizeErrIsNil : SExpr → Option Reg
   | _ => none
 
 def alwaysReturns : SStmt → Bool
-  | .ret _ => true
+  | .ret _ | .retCall _ _ | .retExtCall _ _ _ => true
   | .cons h t => alwaysReturns h || alwaysReturns t
   | .block b => alwaysReturns b
   | .ifElse _ t e => alwaysReturns t && alwaysReturns e
@@ -263,48 +344,77 @@ def balanceFuel : Nat → List Replay.Plan → Replay.Plan
 def balance (ps : List Replay.Plan) : Replay.Plan :=
   balanceFuel ps.length ps
 
+mutual
 def lowerExpr : SExpr → List Replay.Plan
-  | .zeroLit | .constVal | .nilErr | .funcRef _ | .lenOf _ | .capOf _ | .structNil => []
+  | .zeroLit | .oneLit | .constVal | .nilErr | .funcRef _ | .lenOf _ | .capOf _ | .structNil => []
   | .varRead r =>
     if !Replay.refKind r.ty.kind && !Replay.seqKind r.ty.kind then
       [Replay.Plan.access r .direct [] false]
     else
       []
   | .errMsg e => [Replay.Plan.access e .direct [] false]
+  | .methodCallback recv pos _ =>
+    if Replay.refKind recv.ty.kind then
+      [.atom (.alias recv (spawnReg recv pos))]
+    else
+      [Replay.Plan.access recv .direct [] false]
   | .unary x | .convert x => lowerExpr x
   | .binary _ x y => lowerExpr x ++ lowerExpr y
   | .deref p path => [Replay.Plan.access p .direct path false]
   | .fieldRead r path => [Replay.Plan.access r .direct path false]
+  | .fieldHandle r pos _ => [.atom (.alias r (tempReg r pos))]
   | .indexConst a j path => [Replay.Plan.access a (.constant j) path false]
+  | .indexZero a path => [Replay.Plan.access a (.index (zeroReg a)) path false]
   | .indexVar a i path => [Replay.Plan.access a (.index i) path false]
   | .mapLookup m keyTag key path =>
     lowerExpr key ++ [Replay.Plan.access m (.lookup keyTag) path false]
   | .structCons h t => lowerExpr h ++ lowerExpr t
+  | .structLit _ fields => lowerArgs false fields
+  | .sliceLit elems => lowerArgs false elems
+  | .mapLit entries => lowerArgs false entries
+  | .callExpr _ args _ => lowerArgs false args
+  | .extCallExpr _ args _ => lowerArgs false args
+  | .allocExpr args _ => lowerExpr args
+
+def lowerArgs (spawn : Bool) : SArgs → List Replay.Plan
+  | .nil => []
+  | .cons e pos rest =>
+    let base := lowerExpr e
+    let extra :=
+      match e with
+      | .varRead v =>
+        if Replay.refKind v.ty.kind then
+          if spawn then [.atom (.alias v (spawnReg v pos))]
+          else [.atom (.alias v (tempReg v pos))]
+        else []
+      | .fieldHandle r fpos _ =>
+        if spawn then [.atom (.alias r (spawnReg r fpos))]
+        else []
+      | _ => []
+    base ++ extra ++ lowerArgs spawn rest
+end
+
+def lowerArgExpr (spawn : Bool) (e : SExpr) (pos : Nat) : List Replay.Plan :=
+  let base := lowerExpr e
+  match e with
+  | .varRead v =>
+    if Replay.refKind v.ty.kind then
+      if spawn then base ++ [.atom (.alias v (spawnReg v pos))]
+      else base ++ [.atom (.alias v (tempReg v pos))]
+    else base
+  | .fieldHandle r fpos _ =>
+    if spawn then base ++ [.atom (.alias r (spawnReg r fpos))]
+    else base
+  | _ => base
 
 def lowerLVal : SLVal → List Replay.Plan
   | .varField r path => [Replay.Plan.access r .direct path true]
   | .deref p path => [Replay.Plan.access p .direct path true]
   | .indexConst a j path => [Replay.Plan.access a (.constant j) path true]
+  | .indexZero a path => [Replay.Plan.access a (.index (zeroReg a)) path true]
   | .indexVar a i path => [Replay.Plan.access a (.index i) path true]
   | .mapEntry m keyTag key path =>
     lowerExpr key ++ [Replay.Plan.access m (.lookup keyTag) path true]
-
-def lowerArg (spawn : Bool) (a : SArg) : List Replay.Plan :=
-  let base := lowerExpr a.expr
-  match a.expr with
-  | .varRead v =>
-    if Replay.refKind v.ty.kind then
-      if spawn then
-        base ++ [.atom (.alias v (spawnReg v a.sitePos))]
-      else
-        base ++ [.atom (.alias v (tempReg v a.sitePos))]
-    else
-      base
-  | _ => base
-
-def lowerArgs (spawn : Bool) : List SArg → List Replay.Plan
-  | [] => []
-  | a :: as => lowerArg spawn a ++ lowerArgs spawn as
 
 def lowerRhs (dst : Reg) : SRhs → List Replay.Plan
   | .pure e =>
@@ -320,8 +430,8 @@ def lowerRhs (dst : Reg) : SRhs → List Replay.Plan
   | .bytesFromString e => lowerExpr e ++ [.atom (.fresh dst)]
   | .stringFromBytes src pos =>
     [.atom (.alias src (tempReg src pos)), .atom (.fresh dst)]
-  | .copySlice d dPos src =>
-    lowerArg false src ++ [.atom (.alias d (tempReg d dPos)), .atom (.fresh dst)]
+  | .copySlice d dPos srcExpr srcPos =>
+    lowerArgExpr false srcExpr srcPos ++ [.atom (.alias d (tempReg d dPos)), .atom (.fresh dst)]
   | .append src elems => lowerExpr elems ++ [.append src dst]
   | .recv ch => [Replay.Plan.access ch .sync [] false, .atom (.fresh dst)]
   | .recvOk ch => [Replay.Plan.access ch .sync [] false, .atom (.fresh dst)]
@@ -356,11 +466,13 @@ def lowerMultiRhs (bs : List Boundary) (dsts : List (Option Reg)) (rhs : SRhs) :
 
 structure FlowCtx where
   nonNil : List Reg := []
+  nonZero : List Reg := []
   pending : List (Reg × Reg) := []
   deriving DecidableEq, Repr
 
 def FlowCtx.killReg (ctx : FlowCtx) (r : Reg) : FlowCtx :=
   { nonNil := ctx.nonNil.filter (· != r)
+    nonZero := ctx.nonZero.filter (· != r)
     pending := ctx.pending.filter fun p => p.1 != r && p.2 != r }
 
 def FlowCtx.killRegs (ctx : FlowCtx) : List (Option Reg) → FlowCtx
@@ -375,6 +487,9 @@ def FlowCtx.activateFor (ctx : FlowCtx) (errReg : Reg) : List Replay.Plan × Flo
 def FlowCtx.addNonNil (ctx : FlowCtx) (errReg : Reg) : FlowCtx :=
   { ctx with nonNil := errReg :: ctx.nonNil }
 
+def FlowCtx.addNonZero (ctx : FlowCtx) (r : Reg) : FlowCtx :=
+  { ctx with nonZero := r :: ctx.nonZero }
+
 def FlowCtx.keepUnmodified (ctx : FlowCtx) (s1 s2 : SStmt) : List (Reg × Reg) :=
   ctx.pending.filter fun p =>
     noWriteTo p.1 s1 && noWriteTo p.1 s2 && noWriteTo p.2 s1 && noWriteTo p.2 s2
@@ -383,6 +498,11 @@ def listNth? {α : Type} : List α → Nat → Option α
   | [], _ => none
   | a :: _, 0 => some a
   | _ :: as, n + 1 => listNth? as n
+
+def nonEmptyGuard (opt : Option Reg) : List Replay.Plan :=
+  match opt with
+  | some a => [.atom (.fresh (zeroReg a)), .atom (.guard (zeroReg a) a)]
+  | none => []
 
 def lowerCases (bs : List Boundary) : FlowCtx → SStmt → Replay.Plan
   | ctx, .caseBranch conds body next =>
@@ -401,7 +521,7 @@ where
       (p1 ++ p2, c2)
     | .block body =>
       let (p, c1) := lowerStmtFlow bs ctx body
-      (p, { nonNil := c1.nonNil, pending := c1.pending })
+      (p, { nonNil := c1.nonNil, nonZero := c1.nonZero, pending := c1.pending })
     | .varZero dst => ([.atom (.fresh dst)], ctx.killReg dst)
     | .varInit dst rhs => (lowerRhs dst rhs, ctx.killReg dst)
     | .assignVar dst rhs => (lowerRhs dst rhs, ctx.killReg dst)
@@ -417,6 +537,8 @@ where
         | none => killed.pending
       (steps, { killed with pending := nextPending })
     | .assignLVal lhs rhs => (lowerExpr rhs ++ lowerLVal lhs, ctx)
+    | .assignFieldHandle dst dstPos valExpr valPos =>
+      (lowerArgExpr false valExpr valPos ++ [.atom (.alias dst (tempReg dst dstPos))], ctx)
     | .compound dst rhs =>
       (lowerExpr rhs ++ lowerExpr (.varRead dst) ++ [.atom (.fresh dst)], ctx.killReg dst)
     | .compoundLVal lhs rhs => (lowerExpr rhs ++ lowerLVal lhs, ctx)
@@ -426,7 +548,8 @@ where
       (lowerExpr key ++ [Replay.Plan.access m (.lookup keyTag) [] true], ctx)
     | .closeChan ch => ([Replay.Plan.access ch .sync [] true], ctx)
     | .clearCol src pos => ([.atom (.alias src (tempReg src pos))], ctx)
-    | .copyStmt d dPos src => (lowerArg false src ++ [.atom (.alias d (tempReg d dPos))], ctx)
+    | .copyStmt d dPos srcExpr srcPos =>
+      (lowerArgExpr false srcExpr srcPos ++ [.atom (.alias d (tempReg d dPos))], ctx)
     | .callStmt _ args => (lowerArgs false args, ctx)
     | .goCall _ args => (lowerArgs true args, ctx)
     | .deferCall _ args => (lowerArgs false args, ctx)
@@ -435,52 +558,67 @@ where
     | .deferExtCall _ args => (lowerArgs false args, ctx)
     | .send ch val => (lowerExpr val ++ [Replay.Plan.access ch .sync [] true], ctx)
     | .ret vals => (lowerExpr vals ++ [.clear], {})
+    | .retCall _ args => (lowerArgs false args ++ [.clear], {})
+    | .retExtCall _ args _ => (lowerArgs false args ++ [.clear], {})
     | .ifElse cond thenB elseB =>
       let guardStep := match recognizeGuard cond with
         | some (i, a) => [.atom (.guard i a)]
         | none => []
+      let nonEmptyThen := nonEmptyGuard (recognizeNonEmpty cond)
       let (thenAct, thenCtx0) :=
         match recognizeErrIsNil cond with
         | some e => ctx.activateFor e
         | none => ([], ctx)
-      let thenCtx :=
+      let thenCtx1 :=
         match recognizeErrNonNil cond with
         | some e => thenCtx0.addNonNil e
         | none => thenCtx0
+      let thenCtx :=
+        match recognizeNonZero cond with
+        | some x => thenCtx1.addNonZero x
+        | none => thenCtx1
+      let nonEmptyElse :=
+        if elseB.isNil then [] else nonEmptyGuard (recognizeIsEmpty cond)
       let (elseAct, elseCtx0) :=
-        if elseB == .nil then
+        if elseB.isNil then
           ([], ctx)
         else
           match recognizeErrNonNil cond with
           | some e => ctx.activateFor e
           | none => ([], ctx)
-      let elseCtx :=
+      let elseCtx1 :=
         match recognizeErrIsNil cond with
         | some e => elseCtx0.addNonNil e
         | none => elseCtx0
+      let elseCtx :=
+        match recognizeIsZero cond with
+        | some x => elseCtx1.addNonZero x
+        | none => elseCtx1
       let (thenSteps, _) := lowerStmtFlow bs thenCtx thenB
       let (elseSteps, _) := lowerStmtFlow bs elseCtx elseB
-      let yes := balance (guardStep ++ thenAct ++ thenSteps)
-      let no := balance (elseAct ++ elseSteps)
+      let yes := balance (guardStep ++ nonEmptyThen ++ thenAct ++ thenSteps)
+      let no := balance (nonEmptyElse ++ elseAct ++ elseSteps)
       let basePending := ctx.keepUnmodified thenB elseB
-      let (postAct, postCtx) :=
-        if elseB == .nil && alwaysReturns thenB then
+      let (postAct, postCtx0) :=
+        if elseB.isNil && alwaysReturns thenB then
+          let nePost := nonEmptyGuard (recognizeIsEmpty cond)
+          let nzPost := match recognizeIsZero cond with | some x => [x] | none => []
           match recognizeErrNonNil cond with
           | some e =>
-            let (act, c1) := ({ nonNil := [], pending := basePending } : FlowCtx).activateFor e
-            (act, c1)
+            let (act, c1) := ({ nonNil := [], nonZero := nzPost, pending := basePending } : FlowCtx).activateFor e
+            (nePost ++ act, c1)
           | none =>
             match recognizeErrIsNil cond with
-            | some e => ([], { nonNil := [e], pending := basePending })
-            | none => ([], { nonNil := [], pending := basePending })
+            | some e => (nePost, { nonNil := [e], nonZero := nzPost, pending := basePending })
+            | none => (nePost, { nonNil := [], nonZero := nzPost, pending := basePending })
         else
-          ([], { nonNil := [], pending := basePending })
-      (lowerExpr cond ++ [.choice yes no] ++ postAct, postCtx)
+          ([], { nonNil := [], nonZero := [], pending := basePending })
+      (lowerExpr cond ++ [.choice yes no] ++ postAct, postCtx0)
     | .switchStmt tag cases =>
       let tagSteps := match tag with | none => [] | some e => lowerExpr e
       let choicePlan := lowerCases bs ctx cases
       let basePending := ctx.keepUnmodified cases .nil
-      (tagSteps ++ [choicePlan], { nonNil := [], pending := basePending })
+      (tagSteps ++ [choicePlan], { nonNil := [], nonZero := [], pending := basePending })
     | .caseBranch _ _ _ => ([], ctx)
     | .whileLoop cond body =>
       let condSteps := match cond with
@@ -489,7 +627,8 @@ where
           let g := match recognizeGuard e with
             | some (i, a) => [.atom (.guard i a)]
             | none => []
-          lowerExpr e ++ g
+          let ne := nonEmptyGuard (recognizeNonEmpty e)
+          lowerExpr e ++ g ++ ne
       let (bodySteps, _) := lowerStmtFlow bs {} body
       ([.clear, .loop (balance (condSteps ++ bodySteps))], {})
     | .forLoop init cond post body =>
@@ -500,7 +639,8 @@ where
           let g := match recognizeGuard e with
             | some (i, a) => [.atom (.guard i a)]
             | none => []
-          lowerExpr e ++ g
+          let ne := nonEmptyGuard (recognizeNonEmpty e)
+          lowerExpr e ++ g ++ ne
       let (bodySteps, _) := lowerStmtFlow bs {} body
       let (postSteps, _) := lowerStmtFlow bs {} post
       (initSteps ++ [.clear, .loop (balance (condSteps ++ bodySteps ++ postSteps))], {})
@@ -531,7 +671,7 @@ where
     | .selectStmt cases =>
       let choicePlan := lowerSelect bs ctx cases
       let basePending := ctx.keepUnmodified cases .nil
-      ([choicePlan], { nonNil := [], pending := basePending })
+      ([choicePlan], { nonNil := [], nonZero := [], pending := basePending })
     | .selectRecv _ _ _ _ | .selectSend _ _ _ _ | .selectDefault _ _ => ([], ctx)
     | .breakStmt | .continueStmt => ([.clear], {})
   lowerSelect (bs : List Boundary) (ctx : FlowCtx) : SStmt → Replay.Plan
@@ -565,14 +705,42 @@ def lowerStmt (bs : List Boundary) (s : SStmt) : List Replay.Plan :=
 def lowerFunc (bs : List Boundary) (f : SFunc) : Replay.Plan :=
   balance (f.params.map (fun p => Replay.Plan.atom (.fresh p)) ++ lowerStmt bs f.body)
 
-def callSite (callee : Replay.Signature) (args : List SArg) (spawn : Bool) : Replay.Site :=
-  ⟨callee, args.map (fun a => exprRole a.expr), spawn⟩
+def callSite (callee : Replay.Signature) (args : SArgs) (spawn : Bool) : Replay.Site :=
+  ⟨callee, argsRoles args, spawn⟩
 
-def extSite (boundaryId : Nat) (args : List SArg) (retRoles : List Nat) (spawn : Bool) : ExtSite :=
-  ⟨boundaryId, args.map (fun a => exprRole a.expr), retRoles, argCallbacks args, spawn⟩
+def extSite (boundaryId : Nat) (args : SArgs) (retRoles : List Nat) (spawn : Bool) : ExtSite :=
+  ⟨boundaryId, argsRoles args, retRoles, argCallbacks args, spawn⟩
+
+mutual
+def lowerExprCalls : SExpr → List Replay.Site
+  | .unary x | .convert x => lowerExprCalls x
+  | .binary _ x y => lowerExprCalls x ++ lowerExprCalls y
+  | .mapLookup _ _ key _ => lowerExprCalls key
+  | .structCons h t => lowerExprCalls h ++ lowerExprCalls t
+  | .structLit _ fields => lowerArgsCalls fields
+  | .sliceLit elems => lowerArgsCalls elems
+  | .mapLit entries => lowerArgsCalls entries
+  | .callExpr callee args _ => lowerArgsCalls args ++ [callSite callee args false]
+  | .extCallExpr _ args _ => lowerArgsCalls args
+  | .allocExpr args _ => lowerExprCalls args
+  | _ => []
+
+def lowerArgsCalls : SArgs → List Replay.Site
+  | .nil => []
+  | .cons e _ rest => lowerExprCalls e ++ lowerArgsCalls rest
+end
+
+def lowerLValCalls : SLVal → List Replay.Site
+  | .mapEntry _ _ key _ => lowerExprCalls key
+  | _ => []
 
 def lowerRhsCalls : SRhs → List Replay.Site
-  | .call callee args => [callSite callee args false]
+  | .pure e => lowerExprCalls e
+  | .allocMake args | .bytesFromString args | .append _ args => lowerExprCalls args
+  | .copySlice _ _ srcExpr _ => lowerExprCalls srcExpr
+  | .mapLookupOk _ _ key => lowerExprCalls key
+  | .call callee args => lowerArgsCalls args ++ [callSite callee args false]
+  | .extCall _ args => lowerArgsCalls args
   | _ => []
 
 def lowerStmtCalls : SStmt → List Replay.Site
@@ -580,18 +748,38 @@ def lowerStmtCalls : SStmt → List Replay.Site
   | .cons h t => lowerStmtCalls h ++ lowerStmtCalls t
   | .block body => lowerStmtCalls body
   | .varInit _ rhs | .assignVar _ rhs | .multiAssign _ rhs => lowerRhsCalls rhs
-  | .callStmt callee args => [callSite callee args false]
-  | .goCall callee args => [callSite callee args true]
-  | .deferCall callee args => [callSite callee args false]
-  | .ifElse _ thenB elseB => lowerStmtCalls thenB ++ lowerStmtCalls elseB
-  | .switchStmt _ cases => lowerStmtCalls cases
-  | .caseBranch _ body next => lowerStmtCalls body ++ lowerStmtCalls next
-  | .whileLoop _ body | .countedLoop _ _ _ body | .rangeLoop _ _ _ _ body => lowerStmtCalls body
-  | .forLoop init _ post body =>
-    lowerStmtCalls init ++ lowerStmtCalls body ++ lowerStmtCalls post
+  | .assignLVal lhs rhs | .compoundLVal lhs rhs => lowerExprCalls rhs ++ lowerLValCalls lhs
+  | .assignFieldHandle _ _ valExpr _ => lowerExprCalls valExpr
+  | .compound _ rhs => lowerExprCalls rhs
+  | .incDecLVal lhs => lowerLValCalls lhs
+  | .deleteMap _ _ key => lowerExprCalls key
+  | .copyStmt _ _ srcExpr _ => lowerExprCalls srcExpr
+  | .callStmt callee args => lowerArgsCalls args ++ [callSite callee args false]
+  | .goCall callee args => lowerArgsCalls args ++ [callSite callee args true]
+  | .deferCall callee args => lowerArgsCalls args ++ [callSite callee args false]
+  | .extCallStmt _ args | .goExtCall _ args | .deferExtCall _ args => lowerArgsCalls args
+  | .send _ val => lowerExprCalls val
+  | .ret vals => lowerExprCalls vals
+  | .retCall callee args => lowerArgsCalls args ++ [callSite callee args false]
+  | .retExtCall _ args _ => lowerArgsCalls args
+  | .ifElse cond thenB elseB => lowerExprCalls cond ++ lowerStmtCalls thenB ++ lowerStmtCalls elseB
+  | .switchStmt tag cases =>
+    (match tag with | none => [] | some e => lowerExprCalls e) ++ lowerStmtCalls cases
+  | .caseBranch conds body next =>
+    (match conds with | none => [] | some e => lowerExprCalls e) ++ lowerStmtCalls body ++ lowerStmtCalls next
+  | .whileLoop cond body =>
+    (match cond with | none => [] | some e => lowerExprCalls e) ++ lowerStmtCalls body
+  | .countedLoop _ _ cond body => lowerExprCalls cond ++ lowerStmtCalls body
+  | .rangeLoop _ intBound _ _ body =>
+    (match intBound with | none => [] | some e => lowerExprCalls e) ++ lowerStmtCalls body
+  | .forLoop init cond post body =>
+    lowerStmtCalls init ++
+    (match cond with | none => [] | some e => lowerExprCalls e) ++
+    lowerStmtCalls body ++ lowerStmtCalls post
   | .selectStmt cases => lowerStmtCalls cases
-  | .selectRecv _ _ body next | .selectSend _ _ body next | .selectDefault body next =>
-    lowerStmtCalls body ++ lowerStmtCalls next
+  | .selectRecv _ _ body next => lowerStmtCalls body ++ lowerStmtCalls next
+  | .selectSend _ val body next => lowerExprCalls val ++ lowerStmtCalls body ++ lowerStmtCalls next
+  | .selectDefault body next => lowerStmtCalls body ++ lowerStmtCalls next
   | _ => []
 
 def lowerCalls (p : SProg) : List Replay.Site :=
@@ -601,8 +789,36 @@ def optRegRole : Option Reg → Nat
   | none => 0
   | some r => kindRole r.ty.kind
 
+mutual
+def lowerExprExtCalls : SExpr → List ExtSite
+  | .unary x | .convert x => lowerExprExtCalls x
+  | .binary _ x y => lowerExprExtCalls x ++ lowerExprExtCalls y
+  | .mapLookup _ _ key _ => lowerExprExtCalls key
+  | .structCons h t => lowerExprExtCalls h ++ lowerExprExtCalls t
+  | .structLit _ fields => lowerArgsExtCalls fields
+  | .sliceLit elems => lowerArgsExtCalls elems
+  | .mapLit entries => lowerArgsExtCalls entries
+  | .callExpr _ args _ => lowerArgsExtCalls args
+  | .extCallExpr bid args retRole => lowerArgsExtCalls args ++ [extSite bid args [retRole] false]
+  | .allocExpr args _ => lowerExprExtCalls args
+  | _ => []
+
+def lowerArgsExtCalls : SArgs → List ExtSite
+  | .nil => []
+  | .cons e _ rest => lowerExprExtCalls e ++ lowerArgsExtCalls rest
+end
+
+def lowerLValExtCalls : SLVal → List ExtSite
+  | .mapEntry _ _ key _ => lowerExprExtCalls key
+  | _ => []
+
 def lowerRhsExtCalls (retRoles : List Nat) : SRhs → List ExtSite
-  | .extCall bid args => [extSite bid args retRoles false]
+  | .pure e => lowerExprExtCalls e
+  | .allocMake args | .bytesFromString args | .append _ args => lowerExprExtCalls args
+  | .copySlice _ _ srcExpr _ => lowerExprExtCalls srcExpr
+  | .mapLookupOk _ _ key => lowerExprExtCalls key
+  | .call _ args => lowerArgsExtCalls args
+  | .extCall bid args => lowerArgsExtCalls args ++ [extSite bid args retRoles false]
   | _ => []
 
 def lowerStmtExtCalls : SStmt → List ExtSite
@@ -613,18 +829,38 @@ def lowerStmtExtCalls : SStmt → List ExtSite
     lowerRhsExtCalls [kindRole dst.ty.kind] rhs
   | .multiAssign dsts rhs =>
     lowerRhsExtCalls (dsts.map optRegRole) rhs
-  | .extCallStmt bid args => [extSite bid args [] false]
-  | .goExtCall bid args => [extSite bid args [] true]
-  | .deferExtCall bid args => [extSite bid args [] false]
-  | .ifElse _ thenB elseB => lowerStmtExtCalls thenB ++ lowerStmtExtCalls elseB
-  | .switchStmt _ cases => lowerStmtExtCalls cases
-  | .caseBranch _ body next => lowerStmtExtCalls body ++ lowerStmtExtCalls next
-  | .whileLoop _ body | .countedLoop _ _ _ body | .rangeLoop _ _ _ _ body => lowerStmtExtCalls body
-  | .forLoop init _ post body =>
-    lowerStmtExtCalls init ++ lowerStmtExtCalls body ++ lowerStmtExtCalls post
+  | .assignLVal lhs rhs | .compoundLVal lhs rhs => lowerExprExtCalls rhs ++ lowerLValExtCalls lhs
+  | .assignFieldHandle _ _ valExpr _ => lowerExprExtCalls valExpr
+  | .compound _ rhs => lowerExprExtCalls rhs
+  | .incDecLVal lhs => lowerLValExtCalls lhs
+  | .deleteMap _ _ key => lowerExprExtCalls key
+  | .copyStmt _ _ srcExpr _ => lowerExprExtCalls srcExpr
+  | .callStmt _ args | .goCall _ args | .deferCall _ args => lowerArgsExtCalls args
+  | .extCallStmt bid args => lowerArgsExtCalls args ++ [extSite bid args [] false]
+  | .goExtCall bid args => lowerArgsExtCalls args ++ [extSite bid args [] true]
+  | .deferExtCall bid args => lowerArgsExtCalls args ++ [extSite bid args [] false]
+  | .send _ val => lowerExprExtCalls val
+  | .ret vals => lowerExprExtCalls vals
+  | .retCall _ args => lowerArgsExtCalls args
+  | .retExtCall bid args retRoles => lowerArgsExtCalls args ++ [extSite bid args retRoles false]
+  | .ifElse cond thenB elseB => lowerExprExtCalls cond ++ lowerStmtExtCalls thenB ++ lowerStmtExtCalls elseB
+  | .switchStmt tag cases =>
+    (match tag with | none => [] | some e => lowerExprExtCalls e) ++ lowerStmtExtCalls cases
+  | .caseBranch conds body next =>
+    (match conds with | none => [] | some e => lowerExprExtCalls e) ++ lowerStmtExtCalls body ++ lowerStmtExtCalls next
+  | .whileLoop cond body =>
+    (match cond with | none => [] | some e => lowerExprExtCalls e) ++ lowerStmtExtCalls body
+  | .countedLoop _ _ cond body => lowerExprExtCalls cond ++ lowerStmtExtCalls body
+  | .rangeLoop _ intBound _ _ body =>
+    (match intBound with | none => [] | some e => lowerExprExtCalls e) ++ lowerStmtExtCalls body
+  | .forLoop init cond post body =>
+    lowerStmtExtCalls init ++
+    (match cond with | none => [] | some e => lowerExprExtCalls e) ++
+    lowerStmtExtCalls body ++ lowerStmtExtCalls post
   | .selectStmt cases => lowerStmtExtCalls cases
-  | .selectRecv _ _ body next | .selectSend _ _ body next | .selectDefault body next =>
-    lowerStmtExtCalls body ++ lowerStmtExtCalls next
+  | .selectRecv _ _ body next => lowerStmtExtCalls body ++ lowerStmtExtCalls next
+  | .selectSend _ val body next => lowerExprExtCalls val ++ lowerStmtExtCalls body ++ lowerStmtExtCalls next
+  | .selectDefault body next => lowerStmtExtCalls body ++ lowerStmtExtCalls next
   | _ => []
 
 def lowerExtCalls (p : SProg) : List ExtSite :=
@@ -633,12 +869,24 @@ def lowerExtCalls (p : SProg) : List ExtSite :=
 def progSigs (p : SProg) : List Replay.Signature :=
   p.funcs.map (fun f => f.sig)
 
--- Syntactic well-formedness + non-nil error guard rules verified directly on the Go-subset AST.
-def checkExpr (nonNil : List Reg) : SExpr → Bool
-  | .zeroLit | .constVal | .nilErr | .varRead _ | .funcRef _ | .structNil => true
-  | .errMsg e => decide (e ∈ nonNil)
-  | .unary x | .convert x => checkExpr nonNil x
-  | .binary op x y => (op != .divUnchecked) && checkExpr nonNil x && checkExpr nonNil y
+-- Syntactic well-formedness + non-nil error + non-zero divisor guard rules verified directly on the Go-subset AST.
+mutual
+def checkExpr (bs : List Boundary) (ctx : FlowCtx) : SExpr → Bool
+  | .zeroLit | .oneLit | .constVal | .nilErr | .varRead _ | .funcRef _ | .structNil => true
+  | .errMsg e => ctx.nonNil.any (· == e)
+  | .methodCallback recv _ _ => kindRole recv.ty.kind == 0 || kindRole recv.ty.kind == 2
+  | .unary x | .convert x => checkExpr bs ctx x
+  | .binary op x y =>
+    match op with
+    | .divUnchecked => false
+    | .divVar =>
+      let divOK := match y with | .varRead d => ctx.nonZero.any (· == d) | _ => false
+      divOK && checkExpr bs ctx x && checkExpr bs ctx y
+    | .land =>
+      let ctx1 := match recognizeErrNonNil x with | some e => ctx.addNonNil e | none => ctx
+      let ctx2 := match recognizeNonZero x with | some r => ctx1.addNonZero r | none => ctx1
+      checkExpr bs ctx x && checkExpr bs ctx2 y
+    | _ => checkExpr bs ctx x && checkExpr bs ctx y
   | .lenOf r =>
     match r.ty.kind with
     | .dict _ => true
@@ -648,129 +896,174 @@ def checkExpr (nonNil : List Reg) : SExpr → Bool
     | .channel => true
     | k => Replay.seqKind k
   | .deref p _ => p.ty.kind == .cell
-  | .fieldRead r _ => !Replay.refKind r.ty.kind
-  | .indexConst _ _ _ | .indexVar _ _ _ => true
-  | .mapLookup m keyTag key _ => (m.ty.kind == .dict keyTag) && checkExpr nonNil key
-  | .structCons h t => checkExpr nonNil h && checkExpr nonNil t
+  | .fieldRead r _ => !Replay.refKind r.ty.kind || r.ty.kind == .cell
+  | .fieldHandle r _ role =>
+    match r.ty.kind with
+    | .channel => role == 0 || role == 2
+    | .cell => role == 0 || role == 1 || role == 2
+    | _ => false
+  | .indexConst _ _ _ | .indexZero _ _ | .indexVar _ _ _ => true
+  | .mapLookup m keyTag key _ => (m.ty.kind == .dict keyTag) && checkExpr bs ctx key
+  | .structCons h t => checkExpr bs ctx h && checkExpr bs ctx t
+  | .structLit role fields =>
+    checkArgs bs ctx fields &&
+    match role with
+    | 0 => argsAllRole (fun r => r == 0) fields
+    | 1 => argsAllRole (fun r => r == 0 || r == 1 || r == 2) fields
+    | 2 => argsAllRole (fun r => r == 0 || r == 2) fields
+    | _ => false
+  | .sliceLit elems => checkArgs bs ctx elems && argsAllRole (fun r => r == 0) elems
+  | .mapLit entries => checkArgs bs ctx entries && argsAllRole (fun r => r == 0) entries
+  | .callExpr _ args _ => checkArgs bs ctx args
+  | .extCallExpr bid args _ => !boundaryHasFallible bs bid && checkArgs bs ctx args
+  | .allocExpr args role => checkExpr bs ctx args && (role == 1 || role == 2)
 
-def checkLVal (nonNil : List Reg) : SLVal → Bool
-  | .varField r _ => !Replay.refKind r.ty.kind
+def checkArgs (bs : List Boundary) (ctx : FlowCtx) : SArgs → Bool
+  | .nil => true
+  | .cons e _ rest => checkExpr bs ctx e && checkArgs bs ctx rest
+end
+
+def checkLVal (bs : List Boundary) (ctx : FlowCtx) : SLVal → Bool
+  | .varField r _ => !Replay.refKind r.ty.kind || r.ty.kind == .cell
   | .deref p _ => p.ty.kind == .cell
-  | .indexConst _ _ _ | .indexVar _ _ _ => true
-  | .mapEntry m keyTag key _ => (m.ty.kind == .dict keyTag) && checkExpr nonNil key
+  | .indexConst _ _ _ | .indexZero _ _ | .indexVar _ _ _ => true
+  | .mapEntry m keyTag key _ => (m.ty.kind == .dict keyTag) && checkExpr bs ctx key
 
-def checkArgs (nonNil : List Reg) : List SArg → Bool
-  | [] => true
-  | a :: as => checkExpr nonNil a.expr && checkArgs nonNil as
-
-def checkRhs (nonNil : List Reg) (dst : Reg) : SRhs → Bool
+def checkRhs (bs : List Boundary) (ctx : FlowCtx) (dst : Reg) : SRhs → Bool
   | .pure e =>
-    checkExpr nonNil e &&
+    checkExpr bs ctx e &&
     if Replay.refKind dst.ty.kind then
       match e with
       | .varRead src => src.ty == dst.ty
+      | .fieldHandle _ _ role
+      | .structLit role _
+      | .callExpr _ _ role
+      | .extCallExpr _ _ role
+      | .allocExpr _ role => role == kindRole dst.ty.kind
+      | .sliceLit _ => dst.ty.kind == .buffer
+      | .mapLit _ => match dst.ty.kind with | .dict _ => true | _ => false
       | _ => false
     else
       true
-  | .allocNew => dst.ty.kind == .cell
+  | .allocNew => dst.ty.kind == .cell || dst.ty.kind == .channel
   | .allocMake args =>
-    checkExpr nonNil args &&
+    checkExpr bs ctx args &&
     match dst.ty.kind with
     | .buffer | .dict _ | .channel => true
     | _ => false
-  | .bytesFromString e => checkExpr nonNil e && dst.ty.kind == .buffer
+  | .bytesFromString e => checkExpr bs ctx e && dst.ty.kind == .buffer
   | .stringFromBytes src _ => src.ty.kind == .buffer && dst.ty.kind == .text
-  | .copySlice d _ src =>
-    d.ty.kind == .buffer && !Replay.refKind dst.ty.kind && checkExpr nonNil src.expr
+  | .copySlice d _ srcExpr _ =>
+    d.ty.kind == .buffer && !Replay.refKind dst.ty.kind && checkExpr bs ctx srcExpr
   | .append src elems =>
-    checkExpr nonNil elems && src.ty.kind == .buffer && dst.ty == src.ty
+    checkExpr bs ctx elems && src.ty.kind == .buffer && dst.ty == src.ty
   | .recv ch =>
     ch.ty.kind == .channel && !Replay.refKind dst.ty.kind
-  | .call _ args => checkArgs nonNil args
-  | .extCall _ args => checkArgs nonNil args
+  | .call _ args => checkArgs bs ctx args
+  | .extCall bid args => !boundaryHasFallible bs bid && checkArgs bs ctx args
   | _ => false
 
 def allNonRef (dsts : List (Option Reg)) : Bool :=
   dsts.all fun o => match o with | none => true | some r => !Replay.refKind r.ty.kind
 
-def checkMultiRhs (nonNil : List Reg) (dsts : List (Option Reg)) : SRhs → Bool
-  | .call _ args | .extCall _ args => checkArgs nonNil args
+def checkMultiRhs (bs : List Boundary) (ctx : FlowCtx) (dsts : List (Option Reg)) : SRhs → Bool
+  | .call _ args | .extCall _ args => checkArgs bs ctx args
   | .mapLookupOk m keyTag key =>
-    (m.ty.kind == .dict keyTag) && checkExpr nonNil key && allNonRef dsts
+    (m.ty.kind == .dict keyTag) && checkExpr bs ctx key && allNonRef dsts
   | .recvOk ch => ch.ty.kind == .channel && allNonRef dsts
   | _ => false
 
-def checkStmtFlow (inLoop : Bool) (ctx : FlowCtx) : SStmt → Bool × FlowCtx
+def checkStmtFlow (bs : List Boundary) (inLoop : Bool) (ctx : FlowCtx) : SStmt → Bool × FlowCtx
   | .nil => (true, ctx)
   | .cons h t =>
-    let (ok1, c1) := checkStmtFlow inLoop ctx h
-    let (ok2, c2) := checkStmtFlow inLoop c1 t
+    let (ok1, c1) := checkStmtFlow bs inLoop ctx h
+    let (ok2, c2) := checkStmtFlow bs inLoop c1 t
     (ok1 && ok2, c2)
   | .block body =>
-    let (ok, c1) := checkStmtFlow inLoop ctx body
+    let (ok, c1) := checkStmtFlow bs inLoop ctx body
     (ok, c1)
   | .varZero dst => (!Replay.refKind dst.ty.kind, ctx.killReg dst)
-  | .varInit dst rhs | .assignVar dst rhs => (checkRhs ctx.nonNil dst rhs, ctx.killReg dst)
-  | .multiAssign dsts rhs => (checkMultiRhs ctx.nonNil dsts rhs, ctx.killRegs dsts)
+  | .varInit dst rhs | .assignVar dst rhs => (checkRhs bs ctx dst rhs, ctx.killReg dst)
+  | .multiAssign dsts rhs => (checkMultiRhs bs ctx dsts rhs, ctx.killRegs dsts)
   | .assignLVal lhs rhs | .compoundLVal lhs rhs =>
-    (checkExpr ctx.nonNil rhs && checkLVal ctx.nonNil lhs, ctx)
+    (checkExpr bs ctx rhs && checkLVal bs ctx lhs, ctx)
+  | .assignFieldHandle dst _ valExpr _ =>
+    (dst.ty.kind == .cell && checkExpr bs ctx valExpr, ctx)
   | .compound dst rhs =>
-    (!Replay.refKind dst.ty.kind && checkExpr ctx.nonNil rhs, ctx.killReg dst)
+    (!Replay.refKind dst.ty.kind && checkExpr bs ctx rhs, ctx.killReg dst)
   | .incDec dst => (!Replay.refKind dst.ty.kind && !Replay.seqKind dst.ty.kind, ctx.killReg dst)
-  | .incDecLVal lhs => (checkLVal ctx.nonNil lhs, ctx)
-  | .deleteMap m keyTag key => ((m.ty.kind == .dict keyTag) && checkExpr ctx.nonNil key, ctx)
+  | .incDecLVal lhs => (checkLVal bs ctx lhs, ctx)
+  | .deleteMap m keyTag key => ((m.ty.kind == .dict keyTag) && checkExpr bs ctx key, ctx)
   | .closeChan ch => (ch.ty.kind == .channel, ctx)
   | .clearCol src _ =>
     let ok := match src.ty.kind with | .buffer | .dict _ => true | _ => false
     (ok, ctx)
-  | .copyStmt d _ src => (d.ty.kind == .buffer && checkExpr ctx.nonNil src.expr, ctx)
-  | .callStmt _ args | .goCall _ args => (checkArgs ctx.nonNil args, ctx)
-  | .deferCall _ args | .deferExtCall _ args => (!inLoop && checkArgs ctx.nonNil args, ctx)
-  | .extCallStmt _ args | .goExtCall _ args => (checkArgs ctx.nonNil args, ctx)
-  | .send ch val => (ch.ty.kind == .channel && checkExpr ctx.nonNil val, ctx)
-  | .ret vals => (checkExpr ctx.nonNil vals, {})
+  | .copyStmt d _ srcExpr _ => (d.ty.kind == .buffer && checkExpr bs ctx srcExpr, ctx)
+  | .callStmt _ args | .goCall _ args => (checkArgs bs ctx args, ctx)
+  | .deferCall _ args | .deferExtCall _ args => (!inLoop && checkArgs bs ctx args, ctx)
+  | .extCallStmt _ args | .goExtCall _ args => (checkArgs bs ctx args, ctx)
+  | .send ch val => (ch.ty.kind == .channel && checkExpr bs ctx val, ctx)
+  | .ret vals => (checkExpr bs ctx vals, {})
+  | .retCall _ args => (checkArgs bs ctx args, {})
+  | .retExtCall bid args _ => (!boundaryHasFallible bs bid && checkArgs bs ctx args, {})
   | .ifElse cond thenB elseB =>
-    let okCond := checkExpr ctx.nonNil cond
-    let thenCtx :=
+    let okCond := checkExpr bs ctx cond
+    let thenCtx0 :=
       match recognizeErrNonNil cond with
       | some e => ctx.addNonNil e
       | none => ctx
-    let elseCtx :=
+    let thenCtx :=
+      match recognizeNonZero cond with
+      | some x => thenCtx0.addNonZero x
+      | none => thenCtx0
+    let elseCtx0 :=
       match recognizeErrIsNil cond with
       | some e => ctx.addNonNil e
       | none => ctx
-    let (okT, _) := checkStmtFlow inLoop thenCtx thenB
-    let (okE, _) := checkStmtFlow inLoop elseCtx elseB
+    let elseCtx :=
+      match recognizeIsZero cond with
+      | some x => elseCtx0.addNonZero x
+      | none => elseCtx0
+    let (okT, _) := checkStmtFlow bs inLoop thenCtx thenB
+    let (okE, _) := checkStmtFlow bs inLoop elseCtx elseB
+    let keptNN := ctx.nonNil.filter (fun r => noWriteTo r thenB && noWriteTo r elseB)
+    let keptNZ := ctx.nonZero.filter (fun r => noWriteTo r thenB && noWriteTo r elseB)
     let postCtx : FlowCtx :=
-      if elseB == .nil && alwaysReturns thenB then
-        match recognizeErrIsNil cond with
-        | some e => { nonNil := [e] }
-        | none => {}
+      if elseB.isNil && alwaysReturns thenB then
+        let nz := match recognizeIsZero cond with | some x => x :: keptNZ | none => keptNZ
+        let nn := match recognizeErrIsNil cond with | some e => e :: keptNN | none => keptNN
+        { nonNil := nn, nonZero := nz }
       else
-        {}
+        { nonNil := keptNN, nonZero := keptNZ }
     (okCond && okT && okE, postCtx)
   | .switchStmt tag cases =>
-    let okTag := match tag with | none => true | some e => checkExpr ctx.nonNil e
-    let (okC, _) := checkStmtFlow inLoop ctx cases
+    let okTag := match tag with | none => true | some e => checkExpr bs ctx e
+    let (okC, _) := checkStmtFlow bs inLoop ctx cases
     (okTag && okC, {})
   | .caseBranch conds body next =>
-    let okCond := match conds with | none => true | some e => checkExpr ctx.nonNil e
-    let (okB, _) := checkStmtFlow inLoop ctx body
-    let (okN, _) := checkStmtFlow inLoop ctx next
+    let okCond := match conds with | none => true | some e => checkExpr bs ctx e
+    let (okB, _) := checkStmtFlow bs inLoop ctx body
+    let (okN, _) := checkStmtFlow bs inLoop ctx next
     (okCond && okB && okN, {})
   | .whileLoop cond body =>
-    let okC := match cond with | none => true | some e => checkExpr [] e
-    let (okB, _) := checkStmtFlow true {} body
+    let okC := match cond with | none => true | some e => checkExpr bs {} e
+    let bodyCtx : FlowCtx := match cond with
+      | some e => match recognizeNonZero e with | some x => { nonZero := [x] } | none => {}
+      | none => {}
+    let (okB, _) := checkStmtFlow bs true bodyCtx body
     (okC && okB, {})
   | .forLoop init cond post body =>
-    let (okI, _) := checkStmtFlow inLoop ctx init
-    let okC := match cond with | none => true | some e => checkExpr [] e
-    let (okB, _) := checkStmtFlow true {} body
-    let (okP, _) := checkStmtFlow false {} post
+    let (okI, _) := checkStmtFlow bs inLoop ctx init
+    let okC := match cond with | none => true | some e => checkExpr bs {} e
+    let bodyCtx : FlowCtx := match cond with
+      | some e => match recognizeNonZero e with | some x => { nonZero := [x] } | none => {}
+      | none => {}
+    let (okB, _) := checkStmtFlow bs true bodyCtx body
+    let (okP, _) := checkStmtFlow bs false {} post
     (okI && okC && okB && okP, {})
   | .countedLoop counter base cond body =>
-    let okHead := checkExpr [] cond && (recognizeUpper cond == some (counter, base)) && noWriteTo counter body
-    let (okB, _) := checkStmtFlow true {} body
+    let okHead := checkExpr bs {} cond && (recognizeUpper cond == some (counter, base)) && noWriteTo counter body
+    let (okB, _) := checkStmtFlow bs true {} body
     (okHead && okB, {})
   | .rangeLoop src intBound k v body =>
     let srcOK :=
@@ -780,39 +1073,39 @@ def checkStmtFlow (inLoop : Bool) (ctx : FlowCtx) : SStmt → Bool × FlowCtx
         | .dict _ => true
         | .channel => v == none
         | rk => Replay.seqKind rk
-      | none, some e => checkExpr ctx.nonNil e && v == none
+      | none, some e => checkExpr bs ctx e && v == none
       | _, _ => false
     let kOK := match k with | none => true | some r => !Replay.refKind r.ty.kind
     let vOK := match v with | none => true | some r => !Replay.refKind r.ty.kind
-    let (okB, _) := checkStmtFlow true {} body
+    let (okB, _) := checkStmtFlow bs true {} body
     (srcOK && kOK && vOK && okB, {})
   | .selectStmt cases =>
-    let (okC, _) := checkStmtFlow inLoop ctx cases
+    let (okC, _) := checkStmtFlow bs inLoop ctx cases
     (okC, {})
   | .selectRecv ch dst body next =>
     let chOK := ch.ty.kind == .channel
     let dstOK := match dst with | none => true | some r => !Replay.refKind r.ty.kind
     let nextCtx := match dst with | none => ctx | some r => ctx.killReg r
-    let (okB, _) := checkStmtFlow inLoop nextCtx body
-    let (okN, _) := checkStmtFlow inLoop ctx next
+    let (okB, _) := checkStmtFlow bs inLoop nextCtx body
+    let (okN, _) := checkStmtFlow bs inLoop ctx next
     (chOK && dstOK && okB && okN, {})
   | .selectSend ch val body next =>
-    let chOK := ch.ty.kind == .channel && checkExpr ctx.nonNil val
-    let (okB, _) := checkStmtFlow inLoop ctx body
-    let (okN, _) := checkStmtFlow inLoop ctx next
+    let chOK := ch.ty.kind == .channel && checkExpr bs ctx val
+    let (okB, _) := checkStmtFlow bs inLoop ctx body
+    let (okN, _) := checkStmtFlow bs inLoop ctx next
     (chOK && okB && okN, {})
   | .selectDefault body next =>
-    let (okB, _) := checkStmtFlow inLoop ctx body
-    let (okN, _) := checkStmtFlow inLoop ctx next
+    let (okB, _) := checkStmtFlow bs inLoop ctx body
+    let (okN, _) := checkStmtFlow bs inLoop ctx next
     (okB && okN, {})
   | .breakStmt | .continueStmt => (inLoop, {})
 
-def checkStmt (s : SStmt) : Bool :=
-  (checkStmtFlow false {} s).1
+def checkStmt (bs : List Boundary) (s : SStmt) : Bool :=
+  (checkStmtFlow bs false {} s).1
 
 def checkFunc (bs : List Boundary) (f : SFunc) : Bool :=
   (f.sig.args == f.params.map (fun p => kindRole p.ty.kind)) &&
-  checkStmt f.body &&
+  checkStmt bs f.body &&
   (Replay.replay (lowerFunc bs f) {}).1
 
 -- Trust boundary contract verification (S20).
@@ -863,7 +1156,7 @@ def boundaryEntryOK (sigs : List Replay.Signature) (b : Boundary) (s : ExtSite) 
   (b.id == s.boundaryId) &&
   argsMatchContract b s.actualRoles &&
   retsMatchContract b s.retRoles &&
-  s.callbacks.all (fun cb => decide (cb ∈ sigs)) &&
+  s.callbacks.all (fun cb => sigs.any (· == cb)) &&
   (!s.spawn || (b.allowSpawn && s.actualRoles.all (fun k => k == 0 || k == 2 || k == 3)))
 
 def checkBoundaries (sigs : List Replay.Signature) (bs : List Boundary) (sites : List ExtSite) : Bool :=
@@ -886,7 +1179,9 @@ theorem boundariesVerified (sigs : List Replay.Signature) (bs : List Boundary) (
   simp only [boundaryEntryOK, Bool.and_eq_true, beq_iff_eq] at ok
   refine ⟨b, hb, ok.1.1.1.1, ok.1.1.1.2, ok.1.1.2, ?_, ?_⟩
   · intro cb hcb
-    exact decide_eq_true_eq.mp (List.all_eq_true.mp ok.1.2 cb hcb)
+    obtain ⟨x, hx, hxeq⟩ := List.any_eq_true.mp (List.all_eq_true.mp ok.1.2 cb hcb)
+    rw [beq_iff_eq] at hxeq
+    exact hxeq ▸ hx
   · intro yes
     have hsp := ok.2
     simp only [yes, Bool.not_true, Bool.false_or, Bool.and_eq_true, List.all_eq_true,
@@ -900,21 +1195,29 @@ theorem boundariesVerified (sigs : List Replay.Signature) (bs : List Boundary) (
     · exact Or.inr (Or.inr h3)
 
 -- Extraction fidelity theorems: go and defer statements can never be dropped.
-theorem goCall_recorded (callee : Replay.Signature) (args : List SArg) :
+theorem goCall_recorded (callee : Replay.Signature) (args : SArgs) :
     callSite callee args true ∈ lowerStmtCalls (.goCall callee args) := by
   simp [lowerStmtCalls]
 
-theorem goExtCall_recorded (bid : Nat) (args : List SArg) :
+theorem goExtCall_recorded (bid : Nat) (args : SArgs) :
     extSite bid args [] true ∈ lowerStmtExtCalls (.goExtCall bid args) := by
   simp [lowerStmtExtCalls]
 
-theorem deferCall_recorded (callee : Replay.Signature) (args : List SArg) :
+theorem deferCall_recorded (callee : Replay.Signature) (args : SArgs) :
     callSite callee args false ∈ lowerStmtCalls (.deferCall callee args) := by
   simp [lowerStmtCalls]
 
-theorem deferExtCall_recorded (bid : Nat) (args : List SArg) :
+theorem deferExtCall_recorded (bid : Nat) (args : SArgs) :
     extSite bid args [] false ∈ lowerStmtExtCalls (.deferExtCall bid args) := by
   simp [lowerStmtExtCalls]
+
+-- Bound method callbacks can never capture a private (Role 1) receiver.
+theorem methodCallback_no_private_capture (bs : List Boundary) (ctx : FlowCtx)
+    (recv : Reg) (pos : Nat) (sig : Replay.Signature)
+    (h : checkExpr bs ctx (.methodCallback recv pos sig) = true) :
+    kindRole recv.ty.kind = 0 ∨ kindRole recv.ty.kind = 2 := by
+  simp only [checkExpr, Bool.or_eq_true, beq_iff_eq] at h
+  exact h
 
 def checkProg (p : SProg) : Bool :=
   p.funcs.all (checkFunc p.boundaries) &&
@@ -981,5 +1284,37 @@ theorem translation_valid (p : SProg) (plans : List Replay.Plan)
   rw [hplans] at mem
   obtain ⟨f, hf, rfl⟩ := List.mem_map.mp mem
   exact hsafe f hf
+
+-- Modular per-function frontend verification for parallel sharded proofs and caching.
+def validateFunc (sigs : List Replay.Signature) (bs : List Boundary) (f : SFunc)
+    (plan : Replay.Plan) (calls : List Replay.Site) (exts : List ExtSite) : Bool :=
+  sigs.any (· == f.sig) &&
+  checkFunc bs f &&
+  Replay.linked sigs (lowerStmtCalls f.body) &&
+  checkBoundaries sigs bs (lowerStmtExtCalls f.body) &&
+  (plan == lowerFunc bs f) &&
+  (calls == lowerStmtCalls f.body) &&
+  (exts == lowerStmtExtCalls f.body)
+
+theorem func_translation_valid (sigs : List Replay.Signature) (bs : List Boundary) (f : SFunc)
+    (plan : Replay.Plan) (calls : List Replay.Site) (exts : List ExtSite)
+    (h : validateFunc sigs bs f plan calls exts = true) :
+    f.sig ∈ sigs ∧
+    Replay.Safe plan ∧
+    Replay.Closed sigs calls ∧
+    BoundarySafe sigs bs exts ∧
+    plan = lowerFunc bs f ∧
+    calls = lowerStmtCalls f.body ∧
+    exts = lowerStmtExtCalls f.body := by
+  simp only [validateFunc, Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨hmem, hfunc⟩, hlink⟩, hbound⟩, hplan⟩, hcalls⟩, hexts⟩ := h
+  obtain ⟨x, hx, hxeq⟩ := List.any_eq_true.mp hmem
+  rw [beq_iff_eq] at hxeq
+  subst hxeq
+  simp only [checkFunc, Bool.and_eq_true] at hfunc
+  refine ⟨hx, ?_, hcalls ▸ Replay.linkage _ _ hlink, hexts ▸ boundariesVerified _ _ _ hbound,
+    hplan, hcalls, hexts⟩
+  rw [hplan]
+  exact Replay.certified (lowerFunc bs f) hfunc.2
 
 end Golemm.Frontend

@@ -1,0 +1,92 @@
+name: Golemm Verify
+description: Verify Go packages under Golemm formal safety guarantees using pinned Lean 4.14.0
+
+inputs:
+  path:
+    description: Package directory or pattern (e.g. ./...) to verify
+    required: false
+    default: ./...
+  target:
+    description: Target os/arch passed to golemm check (optional)
+    required: false
+    default: ''
+  boundaries:
+    description: Explicit trust-boundary JSON file (optional)
+    required: false
+    default: ''
+  version:
+    description: Golemm Go module version to install (e.g. v0.4.0 or latest)
+    required: false
+    default: latest
+  workers:
+    description: Parallel Lean workers (-j)
+    required: false
+    default: '0'
+  no-cache:
+    description: Disable local Lean theory and proof caches
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+      with:
+        go-version: '1.26.x'
+
+    - name: Restore Lean 4.14.0 and Golemm theory cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.elan
+          ~/.cache/golemm
+        key: golemm-${{ runner.os }}-${{ runner.arch }}-lean4.14.0-${{ inputs.version }}
+        restore-keys: |
+          golemm-${{ runner.os }}-${{ runner.arch }}-lean4.14.0-
+
+    - name: Install pinned Lean 4.14.0
+      shell: bash
+      run: |
+        export PATH="$HOME/.elan/bin:$PATH"
+        if ! command -v lean >/dev/null 2>&1 || ! lean --version | grep -q 'version 4.14.0,'; then
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz -o "$tmp/elan.tar.gz"
+          echo "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  $tmp/elan.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/elan.tar.gz" -C "$tmp"
+          "$tmp/elan-init" -y --no-modify-path --default-toolchain leanprover/lean4:v4.14.0
+        fi
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+    - name: Install golemm
+      shell: bash
+      env:
+        GOLEMM_VERSION: ${{ inputs.version }}
+      run: |
+        go install "github.com/myrk-kale/golemm@${GOLEMM_VERSION}"
+        golemm version
+
+    - name: Run golemm check
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_BOUNDARIES: ${{ inputs.boundaries }}
+        INPUT_WORKERS: ${{ inputs.workers }}
+        INPUT_NO_CACHE: ${{ inputs.no-cache }}
+      run: |
+        args=(check)
+        if [ -n "$INPUT_TARGET" ]; then
+          args+=(-target "$INPUT_TARGET")
+        fi
+        if [ -n "$INPUT_BOUNDARIES" ]; then
+          args+=(-boundaries "$INPUT_BOUNDARIES")
+        fi
+        if [ "$INPUT_WORKERS" != "0" ] && [ -n "$INPUT_WORKERS" ]; then
+          args+=(-j "$INPUT_WORKERS")
+        fi
+        if [ "$INPUT_NO_CACHE" = "true" ]; then
+          args+=(-no-cache)
+        fi
+        args+=("$INPUT_PATH")
+        golemm "${args[@]}" >/dev/null

@@ -22,7 +22,9 @@ func (c *checker) killObj(v types.Object, site ast.Node) {
 			delete(c.facts, p)
 		}
 	}
+	delete(c.nonEmpty, v)
 	delete(c.nonNilErrs, v)
+	delete(c.nonZero, v)
 	if len(c.pending) > 0 {
 		kept := c.pending[:0]
 		for _, pe := range c.pending {
@@ -300,6 +302,14 @@ func (c *checker) statement(s ast.Stmt) {
 			if n.Tok != token.ASSIGN {
 				c.reject(n, "S13", "declarations require an identifier")
 			}
+			if base, fieldType, ok := c.isFieldHandleWrite(n.Lhs[0]); ok {
+				c.visited[un(n.Lhs[0])] = true
+				c.requireReady(base, n.Lhs[0])
+				c.exprExpect(n.Rhs[0], fieldType)
+				c.emitArgTransfer(n.Rhs[0], false)
+				c.emit(".atom (.alias " + c.reg(base) + " " + temporary(c.prog, base, n.Lhs[0].Pos()) + ")")
+				return
+			}
 			c.expr(n.Rhs[0])
 			c.access(n.Lhs[0], true, nil)
 		}
@@ -339,6 +349,22 @@ func (c *checker) statement(s ast.Stmt) {
 		}
 		c.touch(channel, ".sync", nil, true)
 	case *ast.ReturnStmt:
+		if len(n.Results) == 1 && c.currentSig != nil && c.currentSig.Results().Len() > 1 {
+			if call, ok := un(n.Results[0]).(*ast.CallExpr); ok && !c.info.Types[call.Fun].IsType() && c.builtin(call) == "" {
+				expected := make([]types.Type, c.currentSig.Results().Len())
+				for i := range expected {
+					expected[i] = c.currentSig.Results().At(i).Type()
+				}
+				c.invokeWithExpected(call, false, nil, expected)
+				clear(c.facts)
+				clear(c.nonEmpty)
+				clear(c.nonNilErrs)
+				clear(c.nonZero)
+				c.pending = nil
+				c.emit(".clear")
+				return
+			}
+		}
 		for i, e := range n.Results {
 			var expected types.Type
 			if c.currentSig != nil && i < c.currentSig.Results().Len() {
@@ -347,7 +373,9 @@ func (c *checker) statement(s ast.Stmt) {
 			c.exprExpect(e, expected)
 		}
 		clear(c.facts)
+		clear(c.nonEmpty)
 		clear(c.nonNilErrs)
+		clear(c.nonZero)
 		c.pending = nil
 		c.emit(".clear")
 	case *ast.IfStmt:
@@ -368,7 +396,9 @@ func (c *checker) statement(s ast.Stmt) {
 			c.reject(n, "S16", "break and continue are only allowed inside loops")
 		}
 		clear(c.facts)
+		clear(c.nonEmpty)
 		clear(c.nonNilErrs)
+		clear(c.nonZero)
 		c.pending = nil
 		c.emit(".clear")
 	default:
@@ -539,34 +569,56 @@ func (c *checker) ifStmt(n *ast.IfStmt) {
 	}
 	c.expr(n.Cond)
 	savedFacts := maps.Clone(c.facts)
+	savedNonEmpty := maps.Clone(c.nonEmpty)
 	savedNonNil := maps.Clone(c.nonNilErrs)
+	savedNonZero := maps.Clone(c.nonZero)
 	savedPending := clonePending(c.pending)
 
 	errNonNil, isNonNil := c.recognizeErrCmp(n.Cond, token.NEQ)
 	errIsNil, isNil := c.recognizeErrCmp(n.Cond, token.EQL)
+	neVar, hasNonEmpty := c.recognizeNonEmpty(n.Cond)
+	ieVar, hasIsEmpty := c.recognizeIsEmpty(n.Cond)
+	nzVar, hasNonZero := c.recognizeNonZero(n.Cond)
+	izVar, hasIsZero := c.recognizeIsZero(n.Cond)
 
 	yes := c.branch(func() {
 		c.guard(n.Cond)
+		if hasNonEmpty {
+			c.nonEmpty[neVar] = true
+			c.guardZero(neVar)
+		}
 		if isNil {
 			c.activateFor(errIsNil)
 		}
 		if isNonNil {
 			c.nonNilErrs[errNonNil] = true
 		}
+		if hasNonZero {
+			c.nonZero[nzVar] = true
+		}
 		c.stmts(n.Body)
 	})
 
 	c.facts = maps.Clone(savedFacts)
+	c.nonEmpty = maps.Clone(savedNonEmpty)
 	c.nonNilErrs = maps.Clone(savedNonNil)
+	c.nonZero = maps.Clone(savedNonZero)
 	c.pending = clonePending(savedPending)
 	no := ".done"
 	if n.Else != nil {
 		no = c.branch(func() {
+			if hasIsEmpty {
+				c.nonEmpty[ieVar] = true
+				c.guardZero(ieVar)
+			}
 			if isNonNil {
 				c.activateFor(errNonNil)
 			}
 			if isNil {
 				c.nonNilErrs[errIsNil] = true
+			}
+			if hasIsZero {
+				c.nonZero[izVar] = true
 			}
 			switch el := n.Else.(type) {
 			case *ast.BlockStmt:
@@ -580,12 +632,31 @@ func (c *checker) ifStmt(n *ast.IfStmt) {
 	}
 
 	clear(c.facts)
+	clear(c.nonEmpty)
 	c.emit(".choice " + yes + " " + no)
 
 	basePending := c.keepUnmodified(savedPending, n.Body, n.Else)
 	c.nonNilErrs = make(map[types.Object]bool)
+	for obj := range savedNonNil {
+		if c.noWriteTo(obj, n.Body) && c.noWriteTo(obj, n.Else) {
+			c.nonNilErrs[obj] = true
+		}
+	}
+	c.nonZero = make(map[types.Object]bool)
+	for obj := range savedNonZero {
+		if c.noWriteTo(obj, n.Body) && c.noWriteTo(obj, n.Else) {
+			c.nonZero[obj] = true
+		}
+	}
 	c.pending = basePending
 	if n.Else == nil && alwaysReturns(n.Body) {
+		if hasIsEmpty {
+			c.nonEmpty[ieVar] = true
+			c.guardZero(ieVar)
+		}
+		if hasIsZero {
+			c.nonZero[izVar] = true
+		}
 		if isNonNil {
 			c.activateFor(errNonNil)
 		} else if isNil {
@@ -602,7 +673,9 @@ func (c *checker) switchStmt(n *ast.SwitchStmt) {
 		c.expr(n.Tag)
 	}
 	savedFacts := maps.Clone(c.facts)
+	savedNonEmpty := maps.Clone(c.nonEmpty)
 	savedNonNil := maps.Clone(c.nonNilErrs)
+	savedNonZero := maps.Clone(c.nonZero)
 	savedPending := clonePending(c.pending)
 
 	c.visited[n.Body] = true
@@ -623,7 +696,9 @@ func (c *checker) switchStmt(n *ast.SwitchStmt) {
 	branches := make([]string, len(clauses))
 	for i, cc := range clauses {
 		c.facts = maps.Clone(savedFacts)
+		c.nonEmpty = maps.Clone(savedNonEmpty)
 		c.nonNilErrs = maps.Clone(savedNonNil)
+		c.nonZero = maps.Clone(savedNonZero)
 		c.pending = clonePending(savedPending)
 		branches[i] = c.branch(func() {
 			for _, expr := range cc.List {
@@ -640,7 +715,9 @@ func (c *checker) switchStmt(n *ast.SwitchStmt) {
 	}
 	*c.block = append(*c.block, plan)
 	clear(c.facts)
+	clear(c.nonEmpty)
 	c.nonNilErrs = make(map[types.Object]bool)
+	c.nonZero = make(map[types.Object]bool)
 	c.pending = c.keepUnmodified(savedPending, n.Body, nil)
 }
 
@@ -649,15 +726,70 @@ func zero(e ast.Expr) bool {
 	return ok && l.Kind == token.INT && l.Value == "0"
 }
 
+func one(e ast.Expr) bool {
+	l, ok := un(e).(*ast.BasicLit)
+	return ok && l.Kind == token.INT && l.Value == "1"
+}
+
+func (c *checker) lenVar(e ast.Expr) (types.Object, bool) {
+	length, ok := un(e).(*ast.CallExpr)
+	if !ok || c.builtin(length) != "len" || len(length.Args) != 1 {
+		return nil, false
+	}
+	id, ok := un(length.Args[0]).(*ast.Ident)
+	if !ok {
+		return nil, false
+	}
+	a, ok := c.info.ObjectOf(id).(*types.Var)
+	if !ok || a.IsField() || !isSequence(a.Type()) {
+		return nil, false
+	}
+	return a, true
+}
+
+func (c *checker) lowerZero(e ast.Expr) (types.Object, bool) {
+	cmp, ok := un(e).(*ast.BinaryExpr)
+	if !ok {
+		return nil, false
+	}
+	var idExpr ast.Expr
+	switch {
+	case cmp.Op == token.LEQ && zero(cmp.X):
+		idExpr = cmp.Y
+	case cmp.Op == token.GEQ && zero(cmp.Y):
+		idExpr = cmp.X
+	default:
+		return nil, false
+	}
+	id, ok := un(idExpr).(*ast.Ident)
+	if !ok {
+		return nil, false
+	}
+	v, ok := c.info.Uses[id].(*types.Var)
+	if !ok || v.IsField() {
+		return nil, false
+	}
+	return v, true
+}
+
 func (c *checker) upper(e ast.Expr) (pair, bool) {
 	if e == nil {
 		return pair{}, false
 	}
 	cmp, ok := un(e).(*ast.BinaryExpr)
-	if !ok || cmp.Op != token.LSS {
+	if !ok {
 		return pair{}, false
 	}
-	id, ok := un(cmp.X).(*ast.Ident)
+	var idExpr, lenExpr ast.Expr
+	switch cmp.Op {
+	case token.LSS:
+		idExpr, lenExpr = cmp.X, cmp.Y
+	case token.GTR:
+		lenExpr, idExpr = cmp.X, cmp.Y
+	default:
+		return pair{}, false
+	}
+	id, ok := un(idExpr).(*ast.Ident)
 	if !ok {
 		return pair{}, false
 	}
@@ -665,12 +797,11 @@ func (c *checker) upper(e ast.Expr) (pair, bool) {
 	if !ok || i.Type() != types.Typ[types.Int] {
 		return pair{}, false
 	}
-	length, ok := un(cmp.Y).(*ast.CallExpr)
-	if !ok || c.builtin(length) != "len" || len(length.Args) != 1 {
+	a, ok := c.lenVar(lenExpr)
+	if !ok {
 		return pair{}, false
 	}
-	a := c.variable(length.Args[0])
-	return pair{i, a}, isSequence(a.Type())
+	return pair{i, a}, true
 }
 
 func (c *checker) guard(e ast.Expr) {
@@ -678,18 +809,142 @@ func (c *checker) guard(e ast.Expr) {
 	if !ok || both.Op != token.LAND {
 		return
 	}
-	low, ok := un(both.X).(*ast.BinaryExpr)
-	if !ok || low.Op != token.LEQ || !zero(low.X) {
-		return
+	if lowV, ok1 := c.lowerZero(both.X); ok1 {
+		if p, ok2 := c.upper(both.Y); ok2 && lowV == p.index {
+			c.facts[p] = true
+			c.emit(".atom (.guard " + c.reg(p.index) + " " + c.reg(p.base) + ")")
+			return
+		}
 	}
-	id, ok := un(low.Y).(*ast.Ident)
+	if p, ok1 := c.upper(both.X); ok1 {
+		if lowV, ok2 := c.lowerZero(both.Y); ok2 && lowV == p.index {
+			c.facts[p] = true
+			c.emit(".atom (.guard " + c.reg(p.index) + " " + c.reg(p.base) + ")")
+		}
+	}
+}
+
+func (c *checker) recognizeNonEmpty(e ast.Expr) (types.Object, bool) {
+	cmp, ok := un(e).(*ast.BinaryExpr)
 	if !ok {
-		return
+		return nil, false
 	}
-	if p, ok := c.upper(both.Y); ok && c.info.Uses[id] == p.index {
-		c.facts[p] = true
-		c.emit(".atom (.guard " + c.reg(p.index) + " " + c.reg(p.base) + ")")
+	switch cmp.Op {
+	case token.GTR:
+		if zero(cmp.Y) {
+			return c.lenVar(cmp.X)
+		}
+	case token.LSS:
+		if zero(cmp.X) {
+			return c.lenVar(cmp.Y)
+		}
+	case token.GEQ:
+		if one(cmp.Y) {
+			return c.lenVar(cmp.X)
+		}
+	case token.LEQ:
+		if one(cmp.X) {
+			return c.lenVar(cmp.Y)
+		}
+	case token.NEQ:
+		if zero(cmp.Y) {
+			return c.lenVar(cmp.X)
+		}
+		if zero(cmp.X) {
+			return c.lenVar(cmp.Y)
+		}
 	}
+	return nil, false
+}
+
+func (c *checker) recognizeIsEmpty(e ast.Expr) (types.Object, bool) {
+	cmp, ok := un(e).(*ast.BinaryExpr)
+	if !ok {
+		return nil, false
+	}
+	switch cmp.Op {
+	case token.EQL:
+		if zero(cmp.Y) {
+			return c.lenVar(cmp.X)
+		}
+		if zero(cmp.X) {
+			return c.lenVar(cmp.Y)
+		}
+	case token.LEQ:
+		if zero(cmp.Y) {
+			return c.lenVar(cmp.X)
+		}
+	case token.LSS:
+		if one(cmp.Y) {
+			return c.lenVar(cmp.X)
+		}
+	}
+	return nil, false
+}
+
+func (c *checker) nonRefVar(e ast.Expr) (types.Object, bool) {
+	id, ok := un(e).(*ast.Ident)
+	if !ok {
+		return nil, false
+	}
+	v, ok := c.info.Uses[id].(*types.Var)
+	if !ok || v.IsField() || c.handle(v.Type()) {
+		return nil, false
+	}
+	return v, true
+}
+
+func (c *checker) recognizeNonZero(e ast.Expr) (types.Object, bool) {
+	cmp, ok := un(e).(*ast.BinaryExpr)
+	if !ok {
+		return nil, false
+	}
+	switch cmp.Op {
+	case token.NEQ:
+		if zero(cmp.Y) {
+			return c.nonRefVar(cmp.X)
+		}
+		if zero(cmp.X) {
+			return c.nonRefVar(cmp.Y)
+		}
+	case token.GTR:
+		if zero(cmp.Y) {
+			return c.nonRefVar(cmp.X)
+		}
+		if zero(cmp.X) {
+			return c.nonRefVar(cmp.Y)
+		}
+	case token.LSS:
+		if zero(cmp.X) {
+			return c.nonRefVar(cmp.Y)
+		}
+		if zero(cmp.Y) {
+			return c.nonRefVar(cmp.X)
+		}
+	case token.GEQ:
+		if one(cmp.Y) {
+			return c.nonRefVar(cmp.X)
+		}
+	case token.LEQ:
+		if one(cmp.X) {
+			return c.nonRefVar(cmp.Y)
+		}
+	}
+	return nil, false
+}
+
+func (c *checker) recognizeIsZero(e ast.Expr) (types.Object, bool) {
+	cmp, ok := un(e).(*ast.BinaryExpr)
+	if !ok || cmp.Op != token.EQL {
+		return nil, false
+	}
+	if zero(cmp.Y) {
+		return c.nonRefVar(cmp.X)
+	}
+	if zero(cmp.X) {
+		return c.nonRefVar(cmp.Y)
+	}
+	return nil, false
 }
 
 func (c *checker) isCountedLoop(n *ast.ForStmt) bool {
@@ -714,7 +969,9 @@ func (c *checker) loop(n *ast.ForStmt) {
 	prevLoop := c.inLoop
 	if n.Init == nil && n.Post == nil {
 		clear(c.facts)
+		clear(c.nonEmpty)
 		clear(c.nonNilErrs)
+		clear(c.nonZero)
 		c.pending = nil
 		c.emit(".clear")
 		c.inLoop = true
@@ -722,19 +979,30 @@ func (c *checker) loop(n *ast.ForStmt) {
 			if n.Cond != nil {
 				c.expr(n.Cond)
 				c.guard(n.Cond)
+				if ne, ok := c.recognizeNonEmpty(n.Cond); ok {
+					c.nonEmpty[ne] = true
+					c.guardZero(ne)
+				}
+				if nz, ok := c.recognizeNonZero(n.Cond); ok {
+					c.nonZero[nz] = true
+				}
 			}
 			c.stmts(n.Body)
 		})
 		c.inLoop = prevLoop
 		clear(c.facts)
+		clear(c.nonEmpty)
 		clear(c.nonNilErrs)
+		clear(c.nonZero)
 		c.pending = nil
 		c.emit(".loop " + body)
 		return
 	}
 	if c.isCountedLoop(n) {
 		clear(c.facts)
+		clear(c.nonEmpty)
 		clear(c.nonNilErrs)
+		clear(c.nonZero)
 		c.pending = nil
 		c.emit(".clear")
 		init := n.Init.(*ast.AssignStmt)
@@ -756,7 +1024,9 @@ func (c *checker) loop(n *ast.ForStmt) {
 		c.inLoop = prevLoop
 		delete(c.locked, p.index)
 		clear(c.facts)
+		clear(c.nonEmpty)
 		clear(c.nonNilErrs)
+		clear(c.nonZero)
 		c.pending = nil
 		c.emit(".loop " + body)
 		return
@@ -765,13 +1035,22 @@ func (c *checker) loop(n *ast.ForStmt) {
 		c.statement(n.Init)
 	}
 	clear(c.facts)
+	clear(c.nonEmpty)
 	clear(c.nonNilErrs)
+	clear(c.nonZero)
 	c.pending = nil
 	c.emit(".clear")
 	body := c.branch(func() {
 		if n.Cond != nil {
 			c.expr(n.Cond)
 			c.guard(n.Cond)
+			if ne, ok := c.recognizeNonEmpty(n.Cond); ok {
+				c.nonEmpty[ne] = true
+				c.guardZero(ne)
+			}
+			if nz, ok := c.recognizeNonZero(n.Cond); ok {
+				c.nonZero[nz] = true
+			}
 		}
 		c.inLoop = true
 		c.stmts(n.Body)
@@ -782,7 +1061,9 @@ func (c *checker) loop(n *ast.ForStmt) {
 	})
 	c.inLoop = prevLoop
 	clear(c.facts)
+	clear(c.nonEmpty)
 	clear(c.nonNilErrs)
+	clear(c.nonZero)
 	c.pending = nil
 	c.emit(".loop " + body)
 }
@@ -847,7 +1128,9 @@ func (c *checker) rangeLoop(n *ast.RangeStmt) {
 		}
 	}
 	clear(c.facts)
+	clear(c.nonEmpty)
 	clear(c.nonNilErrs)
+	clear(c.nonZero)
 	c.pending = nil
 	c.emit(".clear")
 	prevLoop := c.inLoop
@@ -866,7 +1149,9 @@ func (c *checker) rangeLoop(n *ast.RangeStmt) {
 	})
 	c.inLoop = prevLoop
 	clear(c.facts)
+	clear(c.nonEmpty)
 	clear(c.nonNilErrs)
+	clear(c.nonZero)
 	c.pending = nil
 	c.emit(".loop " + body)
 }
@@ -877,7 +1162,9 @@ func (c *checker) selectStmt(n *ast.SelectStmt) {
 		c.reject(n, "S16", "empty select blocks forever and is outside the subset")
 	}
 	savedFacts := maps.Clone(c.facts)
+	savedNonEmpty := maps.Clone(c.nonEmpty)
 	savedNonNil := maps.Clone(c.nonNilErrs)
+	savedNonZero := maps.Clone(c.nonZero)
 	savedPending := clonePending(c.pending)
 
 	clauses := make([]*ast.CommClause, len(n.Body.List))
@@ -892,7 +1179,9 @@ func (c *checker) selectStmt(n *ast.SelectStmt) {
 	branches := make([]string, len(clauses))
 	for i, cc := range clauses {
 		c.facts = maps.Clone(savedFacts)
+		c.nonEmpty = maps.Clone(savedNonEmpty)
 		c.nonNilErrs = maps.Clone(savedNonNil)
+		c.nonZero = maps.Clone(savedNonZero)
 		c.pending = clonePending(savedPending)
 		branches[i] = c.branch(func() {
 			if cc.Comm != nil {
@@ -954,6 +1243,8 @@ func (c *checker) selectStmt(n *ast.SelectStmt) {
 	}
 	*c.block = append(*c.block, plan)
 	clear(c.facts)
+	clear(c.nonEmpty)
 	c.nonNilErrs = make(map[types.Object]bool)
+	c.nonZero = make(map[types.Object]bool)
 	c.pending = c.keepUnmodified(savedPending, n.Body, nil)
 }

@@ -119,3 +119,82 @@ func main() {
 		t.Fatalf("expected .goCall to be preserved for Lean rejection:\n%s", art.LeanSProg)
 	}
 }
+
+func TestBuildV04ConstructsAndShards(t *testing.T) {
+	dir := t.TempDir()
+	src := `package main
+
+import (
+	"net/http"
+	"sync/atomic"
+)
+
+type App struct {
+	Hits *atomic.Int64
+}
+
+func (a App) handle(w http.ResponseWriter, r *http.Request) {
+	a.Hits.Add(1)
+	w.Header().Set("X-Path", r.URL.Path)
+}
+
+func divSafe(a, b int) int {
+	if b != 0 {
+		return a / b
+	}
+	return 0
+}
+
+func pair(x int) (int, int) {
+	return x, x + 1
+}
+
+func fwd(x int) (int, int) {
+	return pair(x)
+}
+
+func main() {
+	xs := []int{1, 2}
+	if len(xs) > 0 {
+		xs[0] = divSafe(10, 2)
+	}
+	m := map[string]int{"a": 1}
+	if len(m) > 0 {
+	}
+	app := App{Hits: new(atomic.Int64)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /x", app.handle)
+	a, b := fwd(1)
+	if a+b > 0 {
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := loader.Load(dir, "linux/amd64", loader.Options{})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	art, err := Build(prog)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if len(art.FuncASTs) != 5 || art.BoundariesLean == "" {
+		t.Fatalf("expected 5 FuncASTs and BoundariesLean, got %d / %q", len(art.FuncASTs), art.BoundariesLean)
+	}
+	for _, want := range []string{
+		".methodCallback",
+		".divVar",
+		".indexZero",
+		".sliceLit",
+		".mapLit",
+		".structLit",
+		".extCallExpr",
+		".retCall",
+	} {
+		if !strings.Contains(art.LeanSProg, want) {
+			t.Fatalf("expected %q in Lean AST:\n%s", want, art.LeanSProg)
+		}
+	}
+}

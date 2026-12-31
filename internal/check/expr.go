@@ -5,6 +5,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 	"strconv"
 
 	"github.com/myrk-kale/golemm/internal/loader"
@@ -80,10 +81,272 @@ func (c *checker) isStringType(t types.Type) bool {
 	return ok && (b.Kind() == types.String || b.Kind() == types.UntypedString)
 }
 
+func (c *checker) isCancelFuncCall(call *ast.CallExpr) (ast.Expr, bool) {
+	if len(call.Args) != 0 {
+		return nil, false
+	}
+	ot, key, ok := c.prog.MatchOpaqueType(c.info.TypeOf(call.Fun))
+	if !ok || key != (loader.OpaqueKey{Package: "context", Name: "CancelFunc"}) {
+		return nil, false
+	}
+	c.usedOpaques[key] = ot
+	return call.Fun, true
+}
+
+func (c *checker) isStructFieldHandle(sel *ast.SelectorExpr) (types.Object, Role, bool) {
+	s := c.info.Selections[sel]
+	if s == nil || s.Kind() != types.FieldVal || len(s.Index()) != 1 {
+		return nil, Value, false
+	}
+	id, ok := un(sel.X).(*ast.Ident)
+	if !ok {
+		return nil, Value, false
+	}
+	base, ok := c.info.ObjectOf(id).(*types.Var)
+	if !ok || base.IsField() {
+		return nil, Value, false
+	}
+	baseType := types.Unalias(base.Type())
+	fieldType := c.info.TypeOf(sel)
+	if sr, ok := structRole(c.prog, baseType); ok {
+		if sr == Channel {
+			return base, roleOf(c.prog, fieldType), true
+		}
+		if sr == Private && c.handle(fieldType) {
+			return base, roleOf(c.prog, fieldType), true
+		}
+	}
+	if pt, ok := baseType.(*types.Pointer); ok {
+		if sr, ok := structRole(c.prog, pt.Elem()); ok && sr == Private && c.handle(fieldType) {
+			return base, roleOf(c.prog, fieldType), true
+		}
+	}
+	return nil, Value, false
+}
+
+func (c *checker) isFieldHandleWrite(lhs ast.Expr) (types.Object, types.Type, bool) {
+	sel, ok := un(lhs).(*ast.SelectorExpr)
+	if !ok {
+		return nil, nil, false
+	}
+	s := c.info.Selections[sel]
+	if s == nil || s.Kind() != types.FieldVal || len(s.Index()) != 1 {
+		return nil, nil, false
+	}
+	id, ok := un(sel.X).(*ast.Ident)
+	if !ok {
+		return nil, nil, false
+	}
+	base, ok := c.info.ObjectOf(id).(*types.Var)
+	if !ok || base.IsField() {
+		return nil, nil, false
+	}
+	baseType := types.Unalias(base.Type())
+	fieldType := c.info.TypeOf(sel)
+	if sr, ok := structRole(c.prog, baseType); ok {
+		if sr == Channel {
+			c.reject(sel, "S14", "shared struct fields are immutable")
+		}
+		if sr == Private && c.handle(fieldType) {
+			return base, fieldType, true
+		}
+	}
+	if pt, ok := baseType.(*types.Pointer); ok {
+		if sr, ok := structRole(c.prog, pt.Elem()); ok {
+			if sr == Channel {
+				c.reject(sel, "S14", "shared struct fields are immutable")
+			}
+			if sr == Private && c.handle(fieldType) {
+				return base, fieldType, true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+func (c *checker) evalOpaqueField(n *ast.SelectorExpr, of loader.OpaqueField) {
+	recvType := c.info.TypeOf(n.X)
+	if ot, key, ok := c.prog.MatchOpaqueType(recvType); ok {
+		c.usedOpaques[key] = ot
+	}
+	retType := c.info.TypeOf(n)
+	if !c.isVerifiedType(retType) {
+		c.reject(n, "S20", "opaque field type is outside the verified grammar")
+	}
+	if ot, key, ok := c.prog.MatchOpaqueType(retType); ok {
+		c.usedOpaques[key] = ot
+	}
+	c.expr(n.X)
+	recvRole := roleOf(c.prog, recvType)
+	mode := of.Boundary.Args[0]
+	switch mode {
+	case loader.ArgBorrow:
+		if recvRole != Private {
+			c.reject(n.X, "S20", "opaque field requires confined handle receiver")
+		}
+		c.emitArgTransfer(n.X, false)
+	case loader.ArgShared, loader.ArgChannel:
+		if recvRole != Channel {
+			c.reject(n.X, "S20", "opaque field requires shared handle receiver")
+		}
+		c.emitArgTransfer(n.X, false)
+	case loader.ArgRead:
+		if recvRole == Private {
+			c.emitArgTransfer(n.X, false)
+		}
+	case loader.ArgData:
+		if recvRole != Value {
+			c.reject(n.X, "S20", "opaque field requires data receiver")
+		}
+	}
+	retRole := roleOf(c.prog, retType)
+	if !retModeMatchesRole(of.Boundary.Returns[0], retRole) {
+		c.reject(n, "S20", "opaque field return role mismatch")
+	}
+	key := loader.BoundaryKey{Package: of.Boundary.Package, Symbol: of.Boundary.Symbol}
+	c.usedBoundaries[key] = of.Boundary
+	c.result.ExternalCalls = append(c.result.ExternalCalls, ExternalCall{
+		Site:        int(n.Pos()),
+		BoundaryID:  of.Boundary.ID,
+		Package:     of.Boundary.Package,
+		Symbol:      of.Boundary.Symbol,
+		Arguments:   []Role{recvRole},
+		ReturnRoles: []Role{retRole},
+		FuncIndex:   c.currentFunc,
+	})
+}
+
+func (c *checker) evalReadOnlyGlobal(n *ast.SelectorExpr, b loader.Boundary) {
+	retType := c.info.TypeOf(n)
+	if !c.isVerifiedType(retType) {
+		c.reject(n, "S20", "external global type is outside the verified grammar")
+	}
+	if ot, key, ok := c.prog.MatchOpaqueType(retType); ok {
+		c.usedOpaques[key] = ot
+	}
+	retRole := roleOf(c.prog, retType)
+	if len(b.Returns) != 1 || !retModeMatchesRole(b.Returns[0], retRole) {
+		c.reject(n, "S20", "external global role mismatch")
+	}
+	key := loader.BoundaryKey{Package: b.Package, Symbol: b.Symbol}
+	c.usedBoundaries[key] = b
+	c.result.ExternalCalls = append(c.result.ExternalCalls, ExternalCall{
+		Site:        int(n.Pos()),
+		BoundaryID:  b.ID,
+		Package:     b.Package,
+		Symbol:      b.Symbol,
+		ReturnRoles: []Role{retRole},
+		FuncIndex:   c.currentFunc,
+	})
+}
+
+func (c *checker) evalOpaqueConstructor(n *ast.UnaryExpr, lit *ast.CompositeLit, oc loader.OpaqueConstructor) {
+	c.visited[lit] = true
+	if lit.Type != nil {
+		c.markTypeVisited(lit.Type)
+	}
+	retType := c.info.TypeOf(n)
+	if ot, key, ok := c.prog.MatchOpaqueType(retType); ok {
+		c.usedOpaques[key] = ot
+	}
+	allowed := make(map[string]loader.ConstructorField, len(oc.Fields))
+	for _, f := range oc.Fields {
+		allowed[f.Name] = f
+	}
+	provided := make(map[string]ast.Expr, len(lit.Elts))
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			c.reject(elt, "S20", "opaque constructor fields require explicit field names")
+		}
+		keyID, ok := kv.Key.(*ast.Ident)
+		if !ok {
+			c.reject(kv.Key, "S20", "opaque constructor field must be an identifier")
+		}
+		if _, ok := allowed[keyID.Name]; !ok {
+			c.reject(kv, "S20", "field "+keyID.Name+" is not permitted in audited constructor "+oc.Package+"."+oc.TypeName)
+		}
+		if _, dup := provided[keyID.Name]; dup {
+			c.reject(kv, "S20", "duplicate field "+keyID.Name+" in opaque constructor")
+		}
+		provided[keyID.Name] = kv.Value
+	}
+	for _, req := range oc.Required {
+		if _, ok := provided[req]; !ok {
+			c.reject(lit, "S20", "audited constructor "+oc.Package+"."+oc.TypeName+" requires field "+req)
+		}
+	}
+	ext := ExternalCall{
+		Site:       int(n.Pos()),
+		BoundaryID: oc.Boundary.ID,
+		Package:    oc.Boundary.Package,
+		Symbol:     oc.Boundary.Symbol,
+		FuncIndex:  c.currentFunc,
+	}
+	for _, f := range oc.Fields {
+		val, ok := provided[f.Name]
+		if !ok {
+			if f.Mode != loader.ArgData {
+				c.reject(lit, "S20", "omitted non-data field "+f.Name+" in opaque constructor")
+			}
+			ext.Arguments = append(ext.Arguments, Value)
+			continue
+		}
+		argType := c.info.TypeOf(val)
+		if !c.isVerifiedType(argType) {
+			c.reject(val, "S20", "opaque constructor field type cannot cross the trust boundary")
+		}
+		r := roleOf(c.prog, argType)
+		c.expr(val)
+		switch f.Mode {
+		case loader.ArgData:
+			if r != Value {
+				c.reject(val, "S20", "opaque constructor field "+f.Name+" requires pure data")
+			}
+		case loader.ArgShared, loader.ArgChannel:
+			if r != Channel {
+				c.reject(val, "S20", "opaque constructor field "+f.Name+" requires a shared handle")
+			}
+			c.emitArgTransfer(val, false)
+		case loader.ArgBorrow:
+			if r != Private {
+				c.reject(val, "S20", "opaque constructor field "+f.Name+" requires a confined handle")
+			}
+			c.emitArgTransfer(val, false)
+		case loader.ArgRead:
+			if r != Value && r != Private {
+				c.reject(val, "S20", "opaque constructor field "+f.Name+" requires data or confined handle")
+			}
+			if r == Private {
+				c.emitArgTransfer(val, false)
+			}
+		default:
+			c.reject(val, "S20", "unsupported constructor field mode")
+		}
+		ext.Arguments = append(ext.Arguments, r)
+	}
+	retRole := roleOf(c.prog, retType)
+	ext.ReturnRoles = []Role{retRole}
+	key := loader.BoundaryKey{Package: oc.Boundary.Package, Symbol: oc.Boundary.Symbol}
+	c.usedBoundaries[key] = oc.Boundary
+	c.result.ExternalCalls = append(c.result.ExternalCalls, ext)
+}
+
 func (c *checker) invoke(call *ast.CallExpr, spawn bool, dsts []types.Object) (loader.Boundary, bool) {
+	return c.invokeWithExpected(call, spawn, dsts, nil)
+}
+
+func (c *checker) invokeWithExpected(call *ast.CallExpr, spawn bool, dsts []types.Object, expectedTypes []types.Type) (loader.Boundary, bool) {
 	c.visited[call] = true
 	if call.Ellipsis.IsValid() {
 		c.reject(call, "S12", "expected a direct call")
+	}
+	if cancelExpr, ok := c.isCancelFuncCall(call); ok {
+		if len(dsts) != 0 || len(expectedTypes) != 0 {
+			c.reject(call, "S13", "context.CancelFunc returns no values")
+		}
+		b := c.invokeExternal(call, "context", "CancelFunc.Call", nil, cancelExpr, spawn, nil, nil)
+		return b, true
 	}
 	var (
 		fn       *types.Func
@@ -105,7 +368,7 @@ func (c *checker) invoke(call *ast.CallExpr, spawn bool, dsts []types.Object) (l
 					c.reject(call, "S12", "only declared functions can be called here")
 				}
 				if !c.isInternalPkg(fn.Pkg()) {
-					b := c.invokeExternal(call, fn.Pkg().Path(), fn.Name(), fn, nil, spawn, dsts)
+					b := c.invokeExternal(call, fn.Pkg().Path(), fn.Name(), fn, nil, spawn, dsts, expectedTypes)
 					return b, true
 				}
 				break
@@ -130,7 +393,7 @@ func (c *checker) invoke(call *ast.CallExpr, spawn bool, dsts []types.Object) (l
 			}
 			c.usedOpaques[key] = ot
 			symbol := key.Name + "." + fn.Name()
-			b := c.invokeExternal(call, key.Package, symbol, fn, f.X, spawn, dsts)
+			b := c.invokeExternal(call, key.Package, symbol, fn, f.X, spawn, dsts, expectedTypes)
 			return b, true
 		}
 	default:
@@ -150,17 +413,21 @@ func (c *checker) invoke(call *ast.CallExpr, spawn bool, dsts []types.Object) (l
 	for i := 0; i < sig.Params().Len(); i++ {
 		paramTypes = append(paramTypes, sig.Params().At(i).Type())
 	}
-	if len(dsts) == 0 {
+	wantResults := len(dsts)
+	if wantResults == 0 {
+		wantResults = len(expectedTypes)
+	}
+	if wantResults == 0 {
 		if sig.Results().Len() != 0 {
 			c.reject(call, "S13", "call result must be assigned")
 		}
-	} else if sig.Results().Len() != len(dsts) {
+	} else if sig.Results().Len() != wantResults {
 		c.reject(call, "S13", "call result count does not match assignment")
 	}
 	if len(paramTypes) != len(allArgs) {
 		c.reject(call, "S13", "call argument count mismatch")
 	}
-	link := Call{Site: int(call.Pos()), Callee: signatureOf(c.prog, fn), Spawn: spawn}
+	link := Call{Site: int(call.Pos()), Callee: signatureOf(c.prog, fn), Spawn: spawn, FuncIndex: c.currentFunc}
 	for j, arg := range allArgs {
 		t := paramTypes[j]
 		argType := c.info.TypeOf(arg)
@@ -177,12 +444,7 @@ func (c *checker) invoke(call *ast.CallExpr, spawn bool, dsts []types.Object) (l
 		if spawn && r != Channel {
 			c.reject(arg, "S14", "private references cannot cross a goroutine boundary")
 		}
-		v := c.variable(arg)
-		if spawn {
-			c.transfer(v, arg.Pos())
-		} else {
-			c.emit(".atom (.alias " + c.reg(v) + " " + temporary(c.prog, v, arg.Pos()) + ")")
-		}
+		c.emitArgTransfer(arg, spawn)
 	}
 	c.result.Calls = append(c.result.Calls, link)
 	return loader.Boundary{}, false
@@ -191,8 +453,7 @@ func (c *checker) invoke(call *ast.CallExpr, spawn bool, dsts []types.Object) (l
 func (c *checker) emitArgAlias(arg ast.Expr) {
 	c.expr(arg)
 	if c.handle(c.info.TypeOf(arg)) {
-		v := c.variable(arg)
-		c.emit(".atom (.alias " + c.reg(v) + " " + temporary(c.prog, v, arg.Pos()) + ")")
+		c.emitArgTransfer(arg, false)
 	}
 }
 
@@ -233,62 +494,7 @@ func (c *checker) rhs(e ast.Expr, dst types.Object) {
 		}
 		switch c.builtin(n) {
 		case "make", "new":
-			arg := n.Args[0]
-			if !c.info.Types[arg].IsType() {
-				c.reject(arg, "S12", "constructor requires a type")
-			}
-			if c.builtin(n) == "new" {
-				c.typeExpr(arg, data)
-			} else {
-				c.typeExpr(arg, anyType)
-				switch types.Unalias(c.info.TypeOf(arg)).(type) {
-				case *types.Slice:
-					if len(n.Args) < 2 || len(n.Args) > 3 {
-						c.reject(n, "S12", "make slice requires length and optional capacity")
-					}
-					if c.info.Types[un(n.Args[1])].Value != nil {
-						l := c.size(n.Args[1], false)
-						if len(n.Args) == 3 {
-							capVal := c.size(n.Args[2], false)
-							if capVal < l {
-								c.reject(n.Args[2], "S12", "slice capacity cannot be smaller than length")
-							}
-						}
-					} else if len(n.Args) == 2 && isUnsignedType(c.info.TypeOf(n.Args[1])) {
-						c.expr(n.Args[1])
-					} else {
-						c.reject(n.Args[1], "S12", "dynamic slice make requires an unsigned length without separate capacity")
-					}
-				case *types.Map:
-					if len(n.Args) > 2 {
-						c.reject(n, "S12", "make map takes at most one size hint")
-					}
-					if len(n.Args) == 2 {
-						if c.info.Types[un(n.Args[1])].Value != nil {
-							c.size(n.Args[1], false)
-						} else if isUnsignedType(c.info.TypeOf(n.Args[1])) {
-							c.expr(n.Args[1])
-						} else {
-							c.reject(n.Args[1], "S12", "map size hint must be a non-negative constant or unsigned integer")
-						}
-					}
-				case *types.Chan:
-					if len(n.Args) > 2 {
-						c.reject(n, "S12", "make chan takes at most one buffer size")
-					}
-					if len(n.Args) == 2 {
-						if c.info.Types[un(n.Args[1])].Value != nil {
-							c.size(n.Args[1], false)
-						} else if isUnsignedType(c.info.TypeOf(n.Args[1])) {
-							c.expr(n.Args[1])
-						} else {
-							c.reject(n.Args[1], "S12", "channel buffer size must be a non-negative constant or unsigned integer")
-						}
-					}
-				default:
-					c.reject(arg, "S12", "unsupported make type")
-				}
-			}
+			c.checkAllocBuiltin(n)
 		case "append":
 			if len(n.Args) < 2 {
 				c.reject(n, "S12", "append requires at least one element")
@@ -314,7 +520,10 @@ func (c *checker) rhs(e ast.Expr, dst types.Object) {
 		case "len", "cap", "min", "max":
 			c.expr(n)
 		default:
-			c.invoke(n, false, []types.Object{dst})
+			contract, isExt := c.invoke(n, false, []types.Object{dst})
+			if isExt && hasAnyFallibleRet(contract) {
+				c.reject(n, "S20", "fallible external call must be checked against its error")
+			}
 		}
 	case *ast.UnaryExpr:
 		if n.Op == token.ARROW {
@@ -327,11 +536,79 @@ func (c *checker) rhs(e ast.Expr, dst types.Object) {
 	default:
 		c.exprExpect(e, dst.Type())
 		if c.handle(dst.Type()) {
-			c.emit(".atom (.alias " + c.reg(c.variable(e)) + " " + c.reg(dst) + ")")
-			return
+			if id, ok := un(e).(*ast.Ident); ok {
+				if v, ok := c.info.Uses[id].(*types.Var); ok && !v.IsField() {
+					c.emit(".atom (.alias " + c.reg(v) + " " + c.reg(dst) + ")")
+					return
+				}
+			}
 		}
 	}
 	c.fresh(dst)
+}
+
+func (c *checker) checkAllocBuiltin(n *ast.CallExpr) {
+	arg := n.Args[0]
+	if !c.info.Types[arg].IsType() {
+		c.reject(arg, "S12", "constructor requires a type")
+	}
+	if c.builtin(n) == "new" {
+		if ot, key, ok := c.prog.MatchOpaqueType(c.info.TypeOf(n)); ok && ot.Allocatable {
+			c.markTypeVisited(arg)
+			c.usedOpaques[key] = ot
+		} else {
+			c.typeExpr(arg, data)
+		}
+		return
+	}
+	c.typeExpr(arg, anyType)
+	switch types.Unalias(c.info.TypeOf(arg)).(type) {
+	case *types.Slice:
+		if len(n.Args) < 2 || len(n.Args) > 3 {
+			c.reject(n, "S12", "make slice requires length and optional capacity")
+		}
+		if c.info.Types[un(n.Args[1])].Value != nil {
+			l := c.size(n.Args[1], false)
+			if len(n.Args) == 3 {
+				capVal := c.size(n.Args[2], false)
+				if capVal < l {
+					c.reject(n.Args[2], "S12", "slice capacity cannot be smaller than length")
+				}
+			}
+		} else if len(n.Args) == 2 && isUnsignedType(c.info.TypeOf(n.Args[1])) {
+			c.expr(n.Args[1])
+		} else {
+			c.reject(n.Args[1], "S12", "dynamic slice make requires an unsigned length without separate capacity")
+		}
+	case *types.Map:
+		if len(n.Args) > 2 {
+			c.reject(n, "S12", "make map takes at most one size hint")
+		}
+		if len(n.Args) == 2 {
+			if c.info.Types[un(n.Args[1])].Value != nil {
+				c.size(n.Args[1], false)
+			} else if isUnsignedType(c.info.TypeOf(n.Args[1])) {
+				c.expr(n.Args[1])
+			} else {
+				c.reject(n.Args[1], "S12", "map size hint must be a non-negative constant or unsigned integer")
+			}
+		}
+	case *types.Chan:
+		if len(n.Args) > 2 {
+			c.reject(n, "S12", "make chan takes at most one buffer size")
+		}
+		if len(n.Args) == 2 {
+			if c.info.Types[un(n.Args[1])].Value != nil {
+				c.size(n.Args[1], false)
+			} else if isUnsignedType(c.info.TypeOf(n.Args[1])) {
+				c.expr(n.Args[1])
+			} else {
+				c.reject(n.Args[1], "S12", "channel buffer size must be a non-negative constant or unsigned integer")
+			}
+		}
+	default:
+		c.reject(arg, "S12", "unsupported make type")
+	}
 }
 
 func (c *checker) isNilIdent(e ast.Expr) bool {
@@ -382,6 +659,17 @@ func (c *checker) expr(e ast.Expr) {
 		switch n.Op {
 		case token.ADD, token.SUB, token.NOT, token.XOR:
 			c.expr(n.X)
+		case token.AND:
+			lit, ok := un(n.X).(*ast.CompositeLit)
+			if !ok {
+				c.reject(n, "S09", "address-of is only allowed for audited opaque constructors")
+			}
+			oc, ot, key, ok := c.prog.MatchOpaqueConstructor(c.info.TypeOf(n))
+			if !ok {
+				c.reject(n, "S20", "address-of composite literal requires an audited opaque constructor")
+			}
+			c.usedOpaques[key] = ot
+			c.evalOpaqueConstructor(n, lit, oc)
 		default:
 			c.reject(n, "S09", "unsupported unary operation")
 		}
@@ -398,15 +686,13 @@ func (c *checker) expr(e ast.Expr) {
 			}
 		case token.QUO:
 			if !isFloatType(c.info.TypeOf(n.X)) {
-				v := c.info.Types[n.Y].Value
-				if v == nil || v.Kind() != constant.Int || constant.Sign(v) == 0 {
-					c.reject(n.Y, "S09", "integer divisor must be a nonzero integer constant")
+				if !c.isSafeIntDivisor(n.Y) {
+					c.reject(n.Y, "S09", "integer divisor must be a nonzero constant or guarded variable (d != 0)")
 				}
 			}
 		case token.REM:
-			v := c.info.Types[n.Y].Value
-			if v == nil || v.Kind() != constant.Int || constant.Sign(v) == 0 {
-				c.reject(n.Y, "S09", "divisor must be a nonzero integer constant")
+			if !c.isSafeIntDivisor(n.Y) {
+				c.reject(n.Y, "S09", "divisor must be a nonzero constant or guarded variable (d != 0)")
 			}
 		default:
 			c.reject(n, "S09", "unsupported binary operator")
@@ -425,6 +711,21 @@ func (c *checker) expr(e ast.Expr) {
 				c.exprExpect(n.X, c.info.TypeOf(n.Y))
 				c.expr(n.Y)
 			}
+			return
+		}
+		if n.Op == token.LAND {
+			savedNonNil := maps.Clone(c.nonNilErrs)
+			savedNonZero := maps.Clone(c.nonZero)
+			c.expr(n.X)
+			if errV, ok := c.recognizeErrCmp(n.X, token.NEQ); ok {
+				c.nonNilErrs[errV] = true
+			}
+			if nzV, ok := c.recognizeNonZero(n.X); ok {
+				c.nonZero[nzV] = true
+			}
+			c.expr(n.Y)
+			c.nonNilErrs = savedNonNil
+			c.nonZero = savedNonZero
 			return
 		}
 		c.expr(n.X)
@@ -462,6 +763,8 @@ func (c *checker) expr(e ast.Expr) {
 			return
 		}
 		switch c.builtin(n) {
+		case "make", "new":
+			c.checkAllocBuiltin(n)
 		case "len":
 			if len(n.Args) != 1 {
 				c.reject(n, "S09", "len requires one variable")
@@ -491,13 +794,20 @@ func (c *checker) expr(e ast.Expr) {
 				c.expr(arg)
 			}
 		default:
-			c.reject(n, "S09", "only len, cap, min, max, scalar conversions, and guarded err.Error() can be nested in a pure expression")
+			retType := c.info.TypeOf(n)
+			if retType == nil {
+				c.reject(n, "S09", "nested call must return a single value")
+			}
+			if _, isTuple := retType.(*types.Tuple); isTuple {
+				c.reject(n, "S09", "multi-value call cannot be nested in an expression")
+			}
+			c.invokeWithExpected(n, false, nil, []types.Type{retType})
 		}
 	case *ast.StarExpr, *ast.IndexExpr:
 		c.access(n, false, nil)
 	case *ast.SelectorExpr:
 		if pkgID, ok := un(n.X).(*ast.Ident); ok {
-			if _, ok := c.info.Uses[pkgID].(*types.PkgName); ok {
+			if pkgName, ok := c.info.Uses[pkgID].(*types.PkgName); ok {
 				switch obj := c.info.Uses[n.Sel].(type) {
 				case *types.Const:
 					if c.isMapKeyType(c.info.TypeOf(n)) || c.isMapKeyType(obj.Type()) || isUntypedBasic(obj.Type()) {
@@ -508,37 +818,110 @@ func (c *checker) expr(e ast.Expr) {
 					}
 					c.reject(n, "S09", "only base constants can be referenced across packages")
 				case *types.Var:
+					if b, ok := c.prog.MatchReadOnlyGlobal(pkgName.Imported().Path(), obj.Name()); ok {
+						c.evalReadOnlyGlobal(n, b)
+						return
+					}
 					c.reject(n, "S20", "external package variables cannot cross the trust boundary")
 				default:
 					c.reject(n, "S09", "expected a constant or field selection")
 				}
 			}
 		}
+		if of, ot, key, ok := c.prog.MatchOpaqueField(c.info.TypeOf(n.X), n.Sel.Name); ok {
+			c.usedOpaques[key] = ot
+			c.evalOpaqueField(n, of)
+			return
+		}
+		if base, _, ok := c.isStructFieldHandle(n); ok {
+			c.requireReady(base, n.X)
+			c.emit(".atom (.alias " + c.reg(base) + " " + temporary(c.prog, base, n.Pos()) + ")")
+			return
+		}
 		c.access(n, false, nil)
 	case *ast.CompositeLit:
 		if n.Type == nil {
-			c.reject(n, "S09", "missing struct name")
+			c.reject(n, "S09", "composite literal requires an explicit type")
 		}
-		if sel, ok := un(n.Type).(*ast.SelectorExpr); ok {
-			c.visited[sel] = true
-		}
-		t, ok := c.info.TypeOf(n).(*types.Named)
-		if !ok || !c.isInternalPkg(t.Obj().Pkg()) {
-			c.reject(n, "S09", "expected a named data struct")
-		}
-		if _, ok := t.Underlying().(*types.Struct); !ok {
-			c.reject(n, "S09", "expected a named data struct")
-		}
-		for _, element := range n.Elts {
-			kv, ok := element.(*ast.KeyValueExpr)
-			if !ok {
-				c.reject(element, "S09", "struct fields require names")
+		c.markTypeVisited(n.Type)
+		litType := types.Unalias(c.info.TypeOf(n))
+		switch lt := litType.(type) {
+		case *types.Slice:
+			if !c.isVerifiedDataType(lt.Elem()) {
+				c.reject(n, "S09", "slice literal element type must be pure data")
 			}
-			c.exprExpect(kv.Value, c.info.TypeOf(kv.Key))
+			for _, elt := range n.Elts {
+				if _, isKV := elt.(*ast.KeyValueExpr); isKV {
+					c.reject(elt, "S09", "keyed slice literals are outside the subset")
+				}
+				c.exprExpect(elt, lt.Elem())
+			}
+		case *types.Map:
+			if !c.isMapKeyType(lt.Key()) || !c.isVerifiedDataType(lt.Elem()) {
+				c.reject(n, "S09", "map literal requires base keys and pure data values")
+			}
+			for _, elt := range n.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					c.reject(elt, "S09", "map literal entries require key: value")
+				}
+				c.exprExpect(kv.Key, lt.Key())
+				c.exprExpect(kv.Value, lt.Elem())
+			}
+		case *types.Struct:
+			if !isEmptyStruct(lt) || len(n.Elts) != 0 {
+				c.reject(n, "S09", "only empty struct{} or named struct literals are allowed")
+			}
+		case *types.Named:
+			if !c.isInternalPkg(lt.Obj().Pkg()) {
+				c.reject(n, "S09", "expected a named internal struct")
+			}
+			st, ok := lt.Underlying().(*types.Struct)
+			if !ok {
+				c.reject(n, "S09", "expected a named internal struct")
+			}
+			provided := make(map[string]bool, len(n.Elts))
+			for _, element := range n.Elts {
+				kv, ok := element.(*ast.KeyValueExpr)
+				if !ok {
+					c.reject(element, "S09", "struct fields require names")
+				}
+				if keyID, ok := kv.Key.(*ast.Ident); ok {
+					if provided[keyID.Name] {
+						c.reject(kv, "S09", "duplicate struct field "+keyID.Name)
+					}
+					provided[keyID.Name] = true
+				}
+				ft := c.info.TypeOf(kv.Key)
+				c.exprExpect(kv.Value, ft)
+				if c.handle(ft) {
+					c.emitArgTransfer(kv.Value, false)
+				}
+			}
+			for i := 0; i < st.NumFields(); i++ {
+				f := st.Field(i)
+				if c.handle(f.Type()) && !provided[f.Name()] {
+					c.reject(n, "S09", "handle field "+f.Name()+" must be initialized in struct literal")
+				}
+			}
+		default:
+			c.reject(n, "S09", "expected a named struct, slice, or map literal")
 		}
 	default:
 		c.reject(e, "S09", "expression is outside the subset")
 	}
+}
+
+func (c *checker) isSafeIntDivisor(e ast.Expr) bool {
+	if v := c.info.Types[e].Value; v != nil && v.Kind() == constant.Int && constant.Sign(v) != 0 {
+		return true
+	}
+	if id, ok := un(e).(*ast.Ident); ok {
+		if v, ok := c.info.Uses[id].(*types.Var); ok && !v.IsField() && c.nonZero[v] {
+			return true
+		}
+	}
+	return false
 }
 
 func isSequence(t types.Type) bool {
@@ -563,6 +946,13 @@ func (c *checker) access(e ast.Expr, write bool, path []bool) {
 		v := c.variable(n)
 		c.requireReady(v, n)
 		if c.handle(v.Type()) {
+			if sr, ok := structRole(c.prog, v.Type()); ok && sr == Private && len(path) > 0 {
+				c.touch(v, ".direct", path, write)
+				return
+			}
+			if sr, ok := structRole(c.prog, v.Type()); ok && sr == Channel {
+				c.reject(n, "S14", "shared struct fields are immutable")
+			}
 			c.reject(n, "S10", "cannot directly read or overwrite handle via field access")
 		}
 		c.touch(v, ".direct", path, write)
@@ -620,13 +1010,22 @@ func (c *checker) access(e ast.Expr, write bool, path []bool) {
 			c.reject(n, "S10", "invalid sequence base")
 		}
 		if value := c.info.Types[n.Index].Value; value != nil {
-			arr, ok := types.Unalias(a.Type()).(*types.Array)
 			j, exact := constant.Int64Val(constant.ToInt(value))
-			if !ok || !exact || j < 0 || j >= arr.Len() {
-				c.reject(n.Index, "S15", "constant indices require an in-bounds array position")
+			if arr, ok := types.Unalias(a.Type()).(*types.Array); ok {
+				if !exact || j < 0 || j >= arr.Len() {
+					c.reject(n.Index, "S15", "constant indices require an in-bounds array position")
+				}
+				c.expr(n.Index)
+				c.touch(a, "(.constant "+strconv.FormatInt(j, 10)+")", path, write)
+			} else if exact && j == 0 && zero(n.Index) {
+				if !c.nonEmpty[a] {
+					c.reject(n.Index, "S15", "indexing element 0 requires a non-empty guard (len("+a.Name()+") > 0)")
+				}
+				c.expr(n.Index)
+				c.touch(a, "(.index "+zeroRegister(a)+")", path, write)
+			} else {
+				c.reject(n.Index, "S15", "constant indices require an in-bounds array position or guarded index 0")
 			}
-			c.expr(n.Index)
-			c.touch(a, "(.constant "+strconv.FormatInt(j, 10)+")", path, write)
 		} else {
 			i := c.variable(n.Index)
 			if i.Type() != types.Typ[types.Int] || !c.facts[pair{i, a}] {

@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and attach release binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Run fast checks
+        run: |
+          make lint
+          go test -short -race ./...
+      - name: Build release archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            stage="dist/golemm_${TAG}_${os}_${arch}"
+            mkdir -p "$stage"
+            GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -o "$stage/golemm" .
+            cp LICENSE README.md "$stage/"
+            tar -C "$stage" -czf "dist/golemm_${TAG}_${os}_${arch}.tar.gz" golemm LICENSE README.md
+            rm -rf "$stage"
+          done
+          (cd dist && sha256sum golemm_*.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/golemm_*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/golemm_*.tar.gz dist/SHA256SUMS.txt --generate-notes --title "$TAG"
+          fi

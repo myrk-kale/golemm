@@ -12,7 +12,7 @@ import (
 	"github.com/myrk-kale/golemm/internal/loader"
 )
 
-const Profile = "golemm/0.3"
+const Profile = "golemm/0.4"
 
 type Source = loader.Source
 type Dependency = loader.Dependency
@@ -53,8 +53,11 @@ type checker struct {
 	sizes          types.Sizes
 	result         Evidence
 	facts          map[pair]bool
+	nonEmpty       map[types.Object]bool
 	nonNilErrs     map[types.Object]bool
+	nonZero        map[types.Object]bool
 	currentSig     *types.Signature
+	currentFunc    int
 	pending        []pendingEntry
 	inLoop         bool
 	locked         map[types.Object]bool
@@ -212,7 +215,7 @@ func (c *checker) decl(d ast.Decl) {
 						for _, fname := range a.Names {
 							c.name(fname)
 						}
-						c.typeExpr(a.Type, data)
+						c.typeExpr(a.Type, anyType)
 					}
 				default:
 					if !basic(c.info.TypeOf(z.Type)) {
@@ -257,9 +260,12 @@ func (c *checker) decl(d ast.Decl) {
 		var b block
 		c.block = &b
 		c.facts = make(map[pair]bool)
+		c.nonEmpty = make(map[types.Object]bool)
 		c.nonNilErrs = make(map[types.Object]bool)
+		c.nonZero = make(map[types.Object]bool)
 		c.pending = nil
 		c.inLoop = false
+		c.currentFunc = len(c.result.Functions)
 		fnName := n.Name.Name
 		if n.Recv != nil {
 			if len(n.Recv.List) != 1 || len(n.Recv.List[0].Names) != 1 {
@@ -402,14 +408,8 @@ func isHandle(prog *loader.Program, t types.Type) bool {
 	if t == nil || isErrorType(t) {
 		return false
 	}
-	if ot, _, ok := prog.MatchOpaqueType(t); ok {
-		return ot.Mode == loader.OpaqueConfined || ot.Mode == loader.OpaqueShared
-	}
-	switch types.Unalias(t).(type) {
-	case *types.Slice, *types.Map, *types.Pointer, *types.Chan:
-		return true
-	}
-	return false
+	r := roleOf(prog, t)
+	return r == Private || r == Channel
 }
 
 func (c *checker) handle(t types.Type) bool {
@@ -463,8 +463,13 @@ func (c *checker) typeExpr(e ast.Expr, cat category) {
 			return
 		}
 		if c.isInternalPkg(obj.Pkg()) {
-			if cat >= data || basic(t.Underlying()) {
+			if basic(t.Underlying()) {
 				return
+			}
+			if sr, ok := structRole(c.prog, t); ok {
+				if cat == anyType || (cat == data && sr == Value) {
+					return
+				}
 			}
 		}
 	case *ast.SelectorExpr:
@@ -472,8 +477,13 @@ func (c *checker) typeExpr(e ast.Expr, cat category) {
 		if pkgID, ok := un(n.X).(*ast.Ident); ok {
 			if _, ok := c.info.Uses[pkgID].(*types.PkgName); ok {
 				if obj, ok := c.info.Uses[n.Sel].(*types.TypeName); ok && !obj.IsAlias() && c.isInternalPkg(obj.Pkg()) {
-					if cat >= data || basic(t.Underlying()) {
+					if basic(t.Underlying()) {
 						return
+					}
+					if sr, ok := structRole(c.prog, t); ok {
+						if cat == anyType || (cat == data && sr == Value) {
+							return
+						}
 					}
 				}
 			}
@@ -490,11 +500,20 @@ func (c *checker) typeExpr(e ast.Expr, cat category) {
 		}
 	case *ast.StarExpr:
 		if cat == anyType {
+			elemT := c.info.TypeOf(n.X)
+			if sr, ok := structRole(c.prog, elemT); ok && sr == Private {
+				c.typeExpr(n.X, anyType)
+				return
+			}
 			c.typeExpr(n.X, data)
 			return
 		}
 	case *ast.ChanType:
 		if cat == anyType {
+			if isEmptyStruct(c.info.TypeOf(n.Value)) {
+				c.markTypeVisited(n.Value)
+				return
+			}
 			c.typeExpr(n.Value, data)
 			return
 		}
