@@ -33,8 +33,11 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	regP := "⟨0,2,⟨.cell,(.atom 2)⟩⟩"
 	regF := "⟨1,2,⟨.cell,(.atom 1000001)⟩⟩"
 	regErr := "⟨2,2,⟨.integer,(.atom 99)⟩⟩"
+	regA := "⟨3,2,⟨.integer,(.atom 2)⟩⟩"
+	regD := "⟨4,2,⟨.integer,(.atom 2)⟩⟩"
 	validPlan := "(.atom (.fresh " + regP + "))"
-	validAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],.nil⟩],[]⟩"
+	validFuncAST := "⟨⟨1,[1],false⟩,[" + regP + "],.nil⟩"
+	validAST := "⟨[" + validFuncAST + "],[]⟩"
 
 	e := check.Evidence{Functions: []check.Function{{Name: "f", Signature: sig, Plan: validPlan}}}
 	fe := frontend.Artifact{LeanSProg: validAST}
@@ -42,9 +45,25 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 		t.Fatalf("valid baseline rejected: %v", err)
 	}
 
+	// Sharded positive replay: cached run + cache hit + uncached verify mode.
+	cacheDir := t.TempDir()
+	shardedFE := frontend.Artifact{
+		LeanSProg:      validAST,
+		FuncASTs:       []string{validFuncAST},
+		BoundariesLean: "[]",
+	}
+	if err := ReplayWithOptions(ctx, e, shardedFE, ReplayOptions{UseCache: true, Workers: 2, CacheDir: cacheDir}); err != nil {
+		t.Fatalf("sharded replay rejected valid function: %v", err)
+	}
+	if err := ReplayWithOptions(ctx, e, shardedFE, ReplayOptions{UseCache: true, Workers: 2, CacheDir: cacheDir}); err != nil {
+		t.Fatalf("cached sharded replay failed: %v", err)
+	}
+	if err := ReplayWithOptions(ctx, e, shardedFE, ReplayOptions{UseCache: false, Workers: 1}); err != nil {
+		t.Fatalf("uncached sharded replay failed: %v", err)
+	}
+
 	// Adversarial mutation 1: analyzer falsely drops Spawn=true on a go f(p) statement.
-	// The independent frontend AST still records (.goCall ...), so Lean must reject.
-	goAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.goCall ⟨1,[1],false⟩ [⟨(.varRead " + regP + "),10⟩]) .nil)⟩],[]⟩"
+	goAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.goCall ⟨1,[1],false⟩ (.cons (.varRead " + regP + ") 10 .nil)) .nil)⟩],[]⟩"
 	eSpoofedSync := check.Evidence{
 		Functions: []check.Function{{Name: "f", Signature: sig, Plan: validPlan}},
 		Calls:     []check.Call{{Callee: sig, Arguments: sig.Parameters, Spawn: false}},
@@ -53,8 +72,7 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 		t.Fatal("kernel accepted spoofed synchronous call for a go statement in AST")
 	}
 
-	// Adversarial mutation 2: analyzer omits an uninitialized dereference from its Plan,
-	// while the frontend AST contains (.deref ...).
+	// Adversarial mutation 2: analyzer omits an uninitialized dereference from its Plan.
 	derefAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.assignLVal (.deref " + regP + " []) .zeroLit) .nil)⟩],[]⟩"
 	eOmittedDeref := check.Evidence{
 		Functions: []check.Function{{Name: "f", Signature: check.Signature{ID: 1}, Plan: ".done"}},
@@ -65,7 +83,7 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 
 	// Adversarial mutation 3: external call in AST tries to pass a private handle across `go`
 	// even if a corrupted boundary declares allowSpawn = true.
-	goExtAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.goExtCall 77 [⟨(.varRead " + regP + "),20⟩]) .nil)⟩],[⟨77,[.borrow],false,[],true⟩]⟩"
+	goExtAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.goExtCall 77 (.cons (.varRead " + regP + ") 20 .nil)) .nil)⟩],[⟨77,[.borrow],false,[],true⟩]⟩"
 	eGoExt := check.Evidence{
 		Functions: []check.Function{{Name: "f", Signature: sig, Plan: "(.seq (.atom (.fresh " + regP + ")) (.atom (.alias " + regP + " ⟨20,2,⟨.cell,(.atom 2)⟩⟩)))"}},
 		ExternalCalls: []check.ExternalCall{{
@@ -79,7 +97,7 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	}
 
 	// Adversarial mutation 4: analyzer silently drops an external call from ExternalCalls.
-	extAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.extCallStmt 55 [⟨.zeroLit,30⟩]) .nil)⟩],[⟨55,[.data],false,[],false⟩]⟩"
+	extAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.extCallStmt 55 (.cons .zeroLit 30 .nil)) .nil)⟩],[⟨55,[.data],false,[],false⟩]⟩"
 	eOmittedExt := check.Evidence{
 		Functions: []check.Function{{Name: "f", Signature: check.Signature{ID: 1}, Plan: ".done"}},
 	}
@@ -88,9 +106,7 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	}
 
 	// Adversarial mutation 5: fallible handle used before err == nil check.
-	// Lean derives fallible status directly from Boundary 88 (.fallibleHandle, .errVal),
-	// so even if a rogue analyzer forges (.fresh regF) immediately, Lean must reject.
-	fallibleAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.multiAssign [some " + regF + ",some " + regErr + "] (.extCall 88 [⟨.zeroLit,10⟩])) (.cons (.deferExtCall 89 [⟨(.varRead " + regF + "),20⟩]) .nil))⟩],[⟨88,[.data],false,[.fallibleHandle,.errVal],false⟩,⟨89,[.borrow],false,[.errVal],false⟩]⟩"
+	fallibleAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.multiAssign [some " + regF + ",some " + regErr + "] (.extCall 88 (.cons .zeroLit 10 .nil))) (.cons (.deferExtCall 89 (.cons (.varRead " + regF + ") 20 .nil)) .nil))⟩],[⟨88,[.data],false,[.fallibleHandle,.errVal],false⟩,⟨89,[.borrow],false,[.errVal],false⟩]⟩"
 	eForgedFallible := check.Evidence{
 		Functions: []check.Function{{
 			Name:      "f",
@@ -107,7 +123,7 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	}
 
 	// Adversarial mutation 6: callback passed to external boundary is not a verified internal function.
-	cbAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.extCallStmt 90 [⟨(.funcRef ⟨99,[],false⟩),10⟩]) .nil)⟩],[⟨90,[.callback],false,[],false⟩]⟩"
+	cbAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.extCallStmt 90 (.cons (.funcRef ⟨99,[],false⟩) 10 .nil)) .nil)⟩],[⟨90,[.callback],false,[],false⟩]⟩"
 	eBadCB := check.Evidence{
 		Functions: []check.Function{{Name: "f", Signature: check.Signature{ID: 1}, Plan: ".done"}},
 		ExternalCalls: []check.ExternalCall{{
@@ -121,7 +137,7 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	}
 
 	// Adversarial mutation 7: analyzer silently drops a deferExtCall from ExternalCalls.
-	deferExtAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.deferExtCall 55 [⟨.zeroLit,30⟩]) .nil)⟩],[⟨55,[.data],false,[],false⟩]⟩"
+	deferExtAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.deferExtCall 55 (.cons .zeroLit 30 .nil)) .nil)⟩],[⟨55,[.data],false,[],false⟩]⟩"
 	eOmittedDeferExt := check.Evidence{
 		Functions: []check.Function{{Name: "f", Signature: check.Signature{ID: 1}, Plan: ".done"}},
 	}
@@ -139,9 +155,9 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	}
 
 	// Adversarial mutation 9: ArgMode.read private handle crossing `go` boundary.
-	goReadAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.goExtCall 78 [⟨(.varRead " + regP + "),20⟩]) .nil)⟩],[⟨78,[.read],false,[],true⟩]⟩"
+	goReadAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.goExtCall 78 (.cons (.varRead " + regP + ") 20 .nil)) .nil)⟩],[⟨78,[.read],false,[],true⟩]⟩"
 	eGoRead := check.Evidence{
-		Functions: []check.Function{{Name: "f", Signature: sig, Plan: "(.seq (.atom (.fresh " + regP + ")) (.atom (.alias " + regP + " ⟨9223372036854775828,2,⟨.cell,(.atom 2)⟩⟩)))"}},
+		Functions: []check.Function{{Name: "f", Signature: sig, Plan: "(.seq (.atom (.fresh " + regP + ")) (.atom (.alias " + regP + " ⟨20,2,⟨.cell,(.atom 2)⟩⟩)))"}},
 		ExternalCalls: []check.ExternalCall{{
 			BoundaryID: 78,
 			Arguments:  []check.Role{check.Private},
@@ -150,5 +166,59 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	}
 	if Replay(ctx, eGoRead, frontend.Artifact{LeanSProg: goReadAST}) == nil {
 		t.Fatal("kernel accepted read-mode private handle crossing go boundary")
+	}
+
+	// Adversarial mutation 10: unguarded variable division (.divVar) without d != 0 guard.
+	divAST := "⟨[⟨⟨1,[0,0],false⟩,[" + regA + "," + regD + "],(.cons (.varInit " + regA + " (.pure (.binary .divVar (.varRead " + regA + ") (.varRead " + regD + ")))) .nil)⟩],[]⟩"
+	eBadDiv := check.Evidence{
+		Functions: []check.Function{{
+			Name:      "f",
+			Signature: check.Signature{ID: 1, Parameters: []check.Role{check.Value, check.Value}},
+			Plan:      "(.seq (.atom (.fresh " + regA + ")) (.seq (.atom (.fresh " + regD + ")) (.seq (.atom (.access " + regA + " .direct [] false)) (.seq (.atom (.access " + regD + " .direct [] false)) (.atom (.fresh " + regA + "))))))",
+		}},
+	}
+	if Replay(ctx, eBadDiv, frontend.Artifact{LeanSProg: divAST}) == nil {
+		t.Fatal("kernel accepted unguarded variable division")
+	}
+
+	// Adversarial mutation 11: bound method callback capturing a Role 1 (private/confined) receiver.
+	mcFuncAST := "⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.extCallStmt 90 (.cons (.methodCallback " + regP + " 10 ⟨1,[1],false⟩) 10 .nil)) .nil)⟩"
+	eBadMethodCB := check.Evidence{
+		Functions: []check.Function{{
+			Name:      "f",
+			Signature: sig,
+			Plan:      "(.seq (.atom (.fresh " + regP + ")) (.atom (.alias " + regP + " ⟨10,2,⟨.cell,(.atom 2)⟩⟩)))",
+		}},
+		ExternalCalls: []check.ExternalCall{{
+			BoundaryID: 90,
+			Arguments:  []check.Role{check.Callback},
+			Callbacks:  []check.Signature{sig},
+			FuncIndex:  0,
+		}},
+	}
+	if ReplayWithOptions(ctx, eBadMethodCB, frontend.Artifact{
+		LeanSProg:      "⟨[" + mcFuncAST + "],[⟨90,[.callback],false,[],false⟩]⟩",
+		FuncASTs:       []string{mcFuncAST},
+		BoundariesLean: "[⟨90,[.callback],false,[],false⟩]",
+	}, ReplayOptions{UseCache: false}) == nil {
+		t.Fatal("kernel accepted bound method callback capturing a private/confined receiver")
+	}
+
+	// Adversarial mutation 12: nested extCallExpr invoking a fallible boundary without error check.
+	fallibleExprAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.varInit " + regF + " (.pure (.extCallExpr 88 (.cons .zeroLit 10 .nil) 1))) .nil)⟩],[⟨88,[.data],false,[.fallibleHandle,.errVal],false⟩]⟩"
+	eBadFallibleExpr := check.Evidence{
+		Functions: []check.Function{{
+			Name:      "f",
+			Signature: check.Signature{ID: 1},
+			Plan:      "(.atom (.fresh " + regF + "))",
+		}},
+		ExternalCalls: []check.ExternalCall{{
+			BoundaryID:  88,
+			Arguments:   []check.Role{check.Value},
+			ReturnRoles: []check.Role{check.Private},
+		}},
+	}
+	if Replay(ctx, eBadFallibleExpr, frontend.Artifact{LeanSProg: fallibleExprAST}) == nil {
+		t.Fatal("kernel accepted fallible external call nested in expression")
 	}
 }

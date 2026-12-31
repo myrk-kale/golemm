@@ -37,10 +37,10 @@ func TestReject(t *testing.T) {
 		{"extGoSpawn", "S20", `import "fmt";func main(){go fmt.Println("hi")}`},
 		{"useFallibleBeforeCheck", "S20", `import "os";func main(){f, err := os.Open("x"); defer f.Close(); if err != nil { return }}`},
 		{"unguardedErrMsg", "S09", `import "errors";func main(){err := errors.New("boom"); s := err.Error(); _ = s}`},
-		{"opaqueFieldAccess", "S20", `import "net/http";func f(r *http.Request){x := r.Method; _ = x};func main(){}`},
+		{"opaqueFieldAccess", "S20", `import "net/http";func f(r *http.Request){x := r.ProtoMajor; if x > 0 {}};func main(){}`},
 		{"opaqueDeref", "S05", `import "os";func f(a *os.File){x := *a; _ = x};func main(){}`},
 		{"closureCallback", "S20", `import "net/http";func main(){mux := http.NewServeMux(); mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request){})}`},
-		{"boundMethodCallback", "S20", `import "net/http";type S struct{x int};func (s S) h(w http.ResponseWriter, r *http.Request){};func main(){mux := http.NewServeMux(); var s S; mux.HandleFunc("/", s.h)}`},
+		{"boundMethodCallback", "S14", `import "net/http";type S struct{p *int};func (s S) h(w http.ResponseWriter, r *http.Request){};func main(){mux := http.NewServeMux(); s := S{p: new(int)}; mux.HandleFunc("/", s.h)}`},
 		{"global", "S02", `var x int;func main(){x++}`},
 		{"init", "S07", `func init(){};func main(){}`},
 		{"directive", "S02", "//go:build linux\nfunc main(){}"},
@@ -52,7 +52,10 @@ func TestReject(t *testing.T) {
 		{"shadow", "S04", `func main(){x:=1;{x:=2;x++};x++}`},
 		{"builtin", "S04", `func main(){len:=1;len++}`},
 		{"alias", "S05", `type X = int;func main(){}`},
-		{"field", "S05", `type A struct {p *int};func main(){}`},
+		{"confinedZero", "S05", `type A struct {p *int};func main(){var a A; *a.p = 1}`},
+		{"confinedIncompleteLit", "S09", `type A struct {ID int; Items []int};func main(){a := A{ID: 1}; _ = a}`},
+		{"sharedStructWrite", "S14", `import "sync/atomic";type App struct {Count *atomic.Int64};func main(){a := App{Count: new(atomic.Int64)}; a.Count = new(atomic.Int64)}`},
+		{"confinedGoEscape", "S14", `type A struct {Items []int};func f(a A){};func main(){a := A{Items: []int{1}}; go f(a)}`},
 		{"nested", "S05", `type A struct{p [2][]int};func main(){}`},
 		{"interface", "S05", `func f(a interface{}){};func main(){}`},
 		{"unsafeInteger", "S05", `func f(p uintptr){};func main(){}`},
@@ -123,6 +126,11 @@ func TestAccepted(t *testing.T) {
 		`import ("encoding/json"; "os"; "sort"; "strings"); type Item struct{ Name string ` + "`json:\"name\"`" + ` }; func main(){s := make([]int, 0); s = append(s, 3, 1, 2); sort.Ints(s); parts := strings.Split("a,b", ","); if len(parts) > 0 {}; raw, err := json.Marshal(Item{Name: "ok"}); if err != nil { return }; if len(raw) > 0 {}; f, openErr := os.Open("x"); if openErr != nil { return }; defer f.Close()}`,
 		`import "fmt"; func main(){fmt.Println("ok", 42)}`,
 		`import ("math"; "strconv"; "strings"); func main(){raw:=strconv.Itoa(math.MaxInt32); s:=strings.ToUpper(raw); if len(s) > 0 {}}`,
+		`type Bag struct{ID int; Items []int; Tags map[string]int}; func main(){b := Bag{ID: 1, Items: []int{10, 20}, Tags: map[string]int{"k": 1}}; b.ID = 2; b.Items = []int{30}; items := b.Items; if len(items) > 0 { x := items[0]; if x > 0 {} }}`,
+		`func avg(total, count int) int { if count != 0 { return total / count }; return 0 }; func checkDiv(total, count int) bool { return count != 0 && total/count > 1 }; func main(){if avg(10, 2) > 0 && checkDiv(10, 2) {}}`,
+		`func pair(a, b int) (int, int) { return a + 1, b + 2 }; func forward(a, b int) (int, int) { return pair(a, b) }; func bump(x int) int { return x + 1 }; func main(){x, y := forward(bump(1), bump(2)); if x+y > 0 {}}`,
+		`func main(){s := []int{1, 2, 3}; if len(s) > 0 { s[0] = 9 }; i := 1; if i >= 0 && len(s) > i { s[i] = 8 }}`,
+		`import ("context"; "database/sql"; "net/http"; "sync"; "sync/atomic"; "time"); type App struct{ DB *sql.DB; Hits *atomic.Int64; Done chan struct{} }; func (a App) handle(w http.ResponseWriter, r *http.Request) { a.Hits.Add(1); w.Header().Set("Content-Type", "application/json"); p := r.URL.Path; q := r.URL.Query().Get("q"); if len(p) > 0 && len(q) > 0 && r.Method == "GET" { w.WriteHeader(http.StatusOK) } }; func main(){ wg := new(sync.WaitGroup); wg.Add(1); wg.Done(); wg.Wait(); ctx, cancel := context.WithTimeout(context.Background(), time.Second); defer cancel(); err := ctx.Err(); if err != nil {}; db, openErr := sql.Open("sqlite", ":memory:"); if openErr != nil { return }; defer db.Close(); done := make(chan struct{}, 1); app := App{DB: db, Hits: new(atomic.Int64), Done: done}; done <- struct{}{}; mux := http.NewServeMux(); mux.HandleFunc("GET /health", app.handle); srv := &http.Server{Addr: ":8080", Handler: mux, ReadTimeout: time.Second}; closeErr := srv.Close(); if closeErr != nil {} }`,
 	} {
 		if _, err := analyze(t, src); err != nil {
 			t.Errorf("%s: %v", src, err)
@@ -169,6 +177,16 @@ func main() {
 }`)
 	if _, err := Analyze(dir, linux); err == nil || !strings.Contains(err.Error(), "S20") {
 		t.Fatalf("expected S20 rejection for allow_spawn with borrow, got %v", err)
+	}
+	// A manifest with review_required: true must fail closed until reviewed.
+	write(t, dir, "golemm.boundaries.json", `{
+  "contracts": [
+    {"package": "bytes", "symbol": "ToUpper", "args": ["borrow"], "returns": ["fresh_handle"], "review_required": true},
+    {"package": "bytes", "symbol": "Repeat", "args": ["borrow", "data"], "returns": ["fresh_handle"]}
+  ]
+}`)
+	if _, err := Analyze(dir, linux); err == nil || !strings.Contains(err.Error(), "review_required") {
+		t.Fatalf("expected fail-closed review_required rejection, got %v", err)
 	}
 }
 

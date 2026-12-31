@@ -583,3 +583,262 @@ func main() {
 	}
 	command(t, 1, "check", badDir)
 }
+
+func TestProductionFullService(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires Lean")
+	}
+	dir := t.TempDir()
+	src := `package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type OrderItem struct {
+	SKU   string ` + "`json:\"sku\"`" + `
+	Cents int64  ` + "`json:\"cents\"`" + `
+}
+
+type OrderResponse struct {
+	Path    string      ` + "`json:\"path\"`" + `
+	Count   int         ` + "`json:\"count\"`" + `
+	Average int64       ` + "`json:\"average\"`" + `
+	First   string      ` + "`json:\"first\"`" + `
+	Items   []OrderItem ` + "`json:\"items\"`" + `
+}
+
+type App struct {
+	DB       *sql.DB
+	Logger   *slog.Logger
+	Requests *atomic.Int64
+	Done     chan struct{}
+}
+
+func computeAverage(total int64, count int64) int64 {
+	if count != 0 {
+		return total / count
+	}
+	return 0
+}
+
+func (a App) loadOrders(ctx context.Context, limit int) (OrderResponse, error) {
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	rows, err := a.DB.QueryContext(qCtx, "SELECT sku, cents FROM orders LIMIT ?", limit)
+	if err != nil {
+		return OrderResponse{Items: []OrderItem{}}, err
+	}
+	defer rows.Close()
+
+	items := []OrderItem{}
+	var total int64
+	for rows.Next() {
+		sku := new(string)
+		cents := new(int64)
+		scanErr := rows.Scan(sku, cents)
+		if scanErr != nil {
+			return OrderResponse{Items: items}, scanErr
+		}
+		items = append(items, OrderItem{SKU: *sku, Cents: *cents})
+		total += *cents
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return OrderResponse{Items: items}, rowsErr
+	}
+
+	firstSKU := ""
+	if len(items) > 0 {
+		firstSKU = items[0].SKU
+	}
+	resp := OrderResponse{
+		Path:    "/orders",
+		Count:   len(items),
+		Average: computeAverage(total, int64(len(items))),
+		First:   firstSKU,
+		Items:   items,
+	}
+	return resp, nil
+}
+
+func (a App) handleOrders(w http.ResponseWriter, r *http.Request) {
+	a.Requests.Add(1)
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != "GET" {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	limit := 20
+	if rawLimit := r.URL.Query().Get("limit"); len(rawLimit) > 0 {
+		parsed, parseErr := strconv.Atoi(rawLimit)
+		if parseErr == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	resp, err := a.loadOrders(r.Context(), limit)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		a.Logger.Error("query failed", "path", r.URL.Path, "err", err.Error())
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	resp.Path = r.URL.Path
+	payload, encErr := json.Marshal(resp)
+	if encErr != nil {
+		http.Error(w, "encode failed", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, writeErr := w.Write(payload)
+	if writeErr != nil {
+		a.Logger.Error("write failed", "err", writeErr.Error())
+	}
+}
+
+func (a App) handleEcho(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "read failed", http.StatusBadRequest)
+		return
+	}
+	item := new(OrderItem)
+	if decErr := json.Unmarshal(body, item); decErr != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	tags := map[string]int{"cents": int(item.Cents)}
+	if len(tags) > 0 {
+		w.Header().Set("X-SKU", item.SKU)
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func runWorker(wg *sync.WaitGroup, done <-chan struct{}, reqs *atomic.Int64) {
+	defer wg.Done()
+	select {
+	case <-done:
+		reqs.Add(1)
+	}
+}
+
+func main() {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		return
+	}
+	defer db.Close()
+
+	done := make(chan struct{}, 1)
+	app := App{
+		DB:       db,
+		Logger:   slog.Default(),
+		Requests: new(atomic.Int64),
+		Done:     done,
+	}
+
+	wg := new(sync.WaitGroup)
+	wg.Add(1)
+	go runWorker(wg, done, app.Requests)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /orders", app.handleOrders)
+	mux.HandleFunc("POST /echo", app.handleEcho)
+
+	srv := &http.Server{
+		Addr:        ":8080",
+		Handler:     mux,
+		ReadTimeout: 5 * time.Second,
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	done <- struct{}{}
+	wg.Wait()
+
+	if shutErr := srv.Shutdown(sigCtx); shutErr != nil {
+		app.Logger.Error("shutdown", "err", shutErr.Error())
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cert := filepath.Join(dir, "service.json")
+	command(t, 0, "check", "-j", "2", "-o", cert, dir)
+	command(t, 0, "verify", "-j", "2", "-cert", cert, dir)
+}
+
+func TestBoundariesInitAndMultiPackageCLI(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires Lean")
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/v04demo\n\ngo 1.26.0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pkgA := filepath.Join(root, "pkg", "a")
+	pkgB := filepath.Join(root, "pkg", "b")
+	if err := os.MkdirAll(pkgA, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(pkgB, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgA, "a.go"), []byte("package a\n\nfunc Double(x int) int { return x * 2 }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgB, "b.go"), []byte("package b\n\nimport \"bytes\"\n\nfunc Up(raw []byte) []byte { return bytes.ToUpper(raw) }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scaffold boundary manifest for pkgB (bytes.ToUpper is not in default stdlib contracts).
+	manifestPath := filepath.Join(pkgB, "golemm.boundaries.json")
+	command(t, 0, "boundaries", "init", "-o", manifestPath, pkgB)
+
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawManifest), `"review_required": true`) || !strings.Contains(string(rawManifest), `"ToUpper"`) {
+		t.Fatalf("unexpected scaffolded manifest:\n%s", string(rawManifest))
+	}
+
+	// Unreviewed manifest must fail closed under golemm check!
+	command(t, 1, "check", pkgB)
+
+	// After human audit removes review_required and confirms borrow -> fresh_handle, check ./... succeeds!
+	reviewed := `{
+  "contracts": [
+    {"package": "bytes", "symbol": "ToUpper", "args": ["borrow"], "returns": ["fresh_handle"]}
+  ]
+}
+`
+	if err := os.WriteFile(manifestPath, []byte(reviewed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := command(t, 0, "check", "-no-cache", root+"/...")
+	var certs []certificate
+	if err := json.Unmarshal([]byte(out), &certs); err != nil {
+		t.Fatalf("multi-package output is not valid JSON array: %v\n%s", err, out)
+	}
+	if len(certs) != 2 {
+		t.Fatalf("expected 2 package certificates from ./..., got %d", len(certs))
+	}
+}

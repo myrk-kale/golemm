@@ -59,7 +59,28 @@ func keyTag(prog *loader.Program, t types.Type) string {
 
 func tag(t types.Type) string { return strconv.Itoa(int(types.Unalias(t).(*types.Basic).Kind())) }
 
+func fieldDataShape(prog *loader.Program, t types.Type) string {
+	if isHandle(prog, t) {
+		return "(.atom 50)"
+	}
+	return dataShape(prog, t)
+}
+
+func structDataShape(prog *loader.Program, x *types.Named) string {
+	// A nominal tag is the first component. The remaining right spine
+	// contains the fields in declaration order.
+	st := x.Underlying().(*types.Struct)
+	fields := fieldDataShape(prog, st.Field(st.NumFields()-1).Type())
+	for i := st.NumFields() - 2; i >= 0; i-- {
+		fields = "(.pair " + fieldDataShape(prog, st.Field(i).Type()) + " " + fields + ")"
+	}
+	return fmt.Sprintf("(.pair (.atom %d) %s)", 100+int(x.Obj().Pos()), fields)
+}
+
 func dataShape(prog *loader.Program, t types.Type) string {
+	if isEmptyStruct(t) {
+		return "(.atom 98)"
+	}
 	if isErrorType(t) {
 		return "(.atom 99)"
 	}
@@ -81,14 +102,7 @@ func dataShape(prog *loader.Program, t types.Type) string {
 			}
 			return fmt.Sprintf("(.atom %d)", 100+int(x.Obj().Pos()))
 		}
-		// A nominal tag is the first component. The remaining right spine
-		// contains the fields in declaration order.
-		st := x.Underlying().(*types.Struct)
-		fields := dataShape(prog, st.Field(st.NumFields()-1).Type())
-		for i := st.NumFields() - 2; i >= 0; i-- {
-			fields = "(.pair " + dataShape(prog, st.Field(i).Type()) + " " + fields + ")"
-		}
-		return fmt.Sprintf("(.pair (.atom %d) %s)", 100+int(x.Obj().Pos()), fields)
+		return structDataShape(prog, x)
 	default:
 		panic("unvalidated data type: " + t.String())
 	}
@@ -106,6 +120,9 @@ func fieldPath(s *types.Struct, index int) []bool {
 }
 
 func shape(prog *loader.Program, t types.Type) (string, string) {
+	if isEmptyStruct(t) {
+		return ".local", "(.atom 98)"
+	}
 	if isErrorType(t) {
 		return ".local", "(.atom 99)"
 	}
@@ -122,6 +139,11 @@ func shape(prog *loader.Program, t types.Type) (string, string) {
 	}
 	switch x := types.Unalias(t).(type) {
 	case *types.Pointer:
+		if n, ok := types.Unalias(x.Elem()).(*types.Named); ok {
+			if _, isSt := n.Underlying().(*types.Struct); isSt {
+				return ".cell", structDataShape(prog, n)
+			}
+		}
 		return ".cell", dataShape(prog, x.Elem())
 	case *types.Slice:
 		return ".buffer", dataShape(prog, x.Elem())
@@ -142,6 +164,16 @@ func shape(prog *loader.Program, t types.Type) (string, string) {
 		if b, ok := x.Underlying().(*types.Basic); ok && b.Kind() == types.String {
 			return ".text", dataShape(prog, types.Typ[types.Uint8])
 		}
+		if sr, ok := structRole(prog, x); ok {
+			switch sr {
+			case Private:
+				return ".cell", structDataShape(prog, x)
+			case Channel:
+				return ".channel", fmt.Sprintf("(.atom %d)", 100+int(x.Obj().Pos()))
+			default:
+				return ".local", structDataShape(prog, x)
+			}
+		}
 	}
 	return ".local", dataShape(prog, t)
 }
@@ -149,6 +181,11 @@ func shape(prog *loader.Program, t types.Type) (string, string) {
 func register(prog *loader.Program, v types.Object, thread token.Pos) string {
 	kind, elem := shape(prog, v.Type())
 	return fmt.Sprintf("⟨%d,%d,⟨%s,%s⟩⟩", thread, v.Pos(), kind, elem)
+}
+
+func zeroRegister(v types.Object) string {
+	// The synthetic zero index register occupies a disjoint range (offset 2^62).
+	return fmt.Sprintf("⟨0,%d,⟨.integer,(.atom 2)⟩⟩", uint64(v.Pos())+(1<<62))
 }
 
 func temporary(prog *loader.Program, v types.Object, pos token.Pos) string {
@@ -159,6 +196,11 @@ func temporary(prog *loader.Program, v types.Object, pos token.Pos) string {
 
 func (c *checker) reg(v types.Object) string { return register(c.prog, v, 0) }
 func (c *checker) fresh(v types.Object)      { c.emit(".atom (.fresh " + c.reg(v) + ")") }
+func (c *checker) guardZero(v types.Object) {
+	zr := zeroRegister(v)
+	c.emit(".atom (.fresh " + zr + ")")
+	c.emit(".atom (.guard " + zr + " " + c.reg(v) + ")")
+}
 func (c *checker) transfer(v types.Object, pos token.Pos) {
 	c.emit(".atom (.alias " + c.reg(v) + " " + register(c.prog, v, pos) + ")")
 }

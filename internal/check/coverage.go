@@ -24,7 +24,60 @@ func isErrorType(t types.Type) bool {
 	return types.Identical(types.Unalias(t), types.Universe.Lookup("error").Type())
 }
 
+func isEmptyStruct(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	st, ok := types.Unalias(t).(*types.Struct)
+	return ok && st.NumFields() == 0
+}
+
+func structRole(prog *loader.Program, t types.Type) (Role, bool) {
+	return structRoleSeen(prog, t, nil)
+}
+
+func structRoleSeen(prog *loader.Program, t types.Type, seen map[*types.Named]bool) (Role, bool) {
+	n, ok := types.Unalias(t).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil {
+		return Value, false
+	}
+	if _, internal := prog.InternalByPkg[n.Obj().Pkg()]; !internal {
+		return Value, false
+	}
+	st, ok := n.Underlying().(*types.Struct)
+	if !ok || st.NumFields() == 0 {
+		return Value, false
+	}
+	if seen[n] {
+		return Private, true
+	}
+	if seen == nil {
+		seen = make(map[*types.Named]bool)
+	}
+	seen[n] = true
+	defer delete(seen, n)
+
+	hasChannel := false
+	for i := 0; i < st.NumFields(); i++ {
+		fr := roleOfSeen(prog, st.Field(i).Type(), seen)
+		switch fr {
+		case Private, Callback:
+			return Private, true
+		case Channel:
+			hasChannel = true
+		}
+	}
+	if hasChannel {
+		return Channel, true
+	}
+	return Value, true
+}
+
 func roleOf(prog *loader.Program, t types.Type) Role {
+	return roleOfSeen(prog, t, nil)
+}
+
+func roleOfSeen(prog *loader.Program, t types.Type, seen map[*types.Named]bool) Role {
 	if t == nil {
 		return Value
 	}
@@ -42,14 +95,16 @@ func roleOf(prog *loader.Program, t types.Type) Role {
 		}
 	}
 	u := types.Unalias(t)
-	if _, ok := u.(*types.Chan); ok {
+	switch u.(type) {
+	case *types.Chan:
 		return Channel
-	}
-	if _, ok := u.(*types.Signature); ok {
+	case *types.Signature:
 		return Callback
-	}
-	if isHandle(prog, u) {
+	case *types.Pointer, *types.Slice, *types.Map:
 		return Private
+	}
+	if sr, ok := structRoleSeen(prog, u, seen); ok {
+		return sr
 	}
 	return Value
 }
@@ -77,6 +132,7 @@ type Call struct {
 	Callee    Signature
 	Arguments []Role
 	Spawn     bool
+	FuncIndex int `json:"-"`
 }
 
 // This traversal is independent of statement recursion. If a new branch
@@ -94,7 +150,7 @@ func (c *checker) coverage(f *ast.File) {
 				return true
 			}
 		case *ast.UnaryExpr:
-			if x.Op != token.ARROW {
+			if x.Op != token.ARROW && x.Op != token.AND {
 				return true
 			}
 		case ast.Stmt, *ast.CallExpr, *ast.IndexExpr, *ast.SelectorExpr:

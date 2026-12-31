@@ -17,6 +17,7 @@ type ExternalCall struct {
 	ReturnRoles []Role      `json:",omitempty"`
 	Callbacks   []Signature `json:",omitempty"`
 	Spawn       bool
+	FuncIndex   int `json:"-"`
 }
 
 func isAnyInterface(t types.Type) bool {
@@ -67,14 +68,21 @@ func (c *checker) isVerifiedType(t types.Type) bool {
 		return true
 	}
 	switch x := types.Unalias(t).(type) {
+	case *types.Named:
+		if _, ok := structRole(c.prog, x); ok {
+			return true
+		}
 	case *types.Pointer:
+		if sr, ok := structRole(c.prog, x.Elem()); ok && sr == Private {
+			return true
+		}
 		return c.isVerifiedDataType(x.Elem())
 	case *types.Slice:
 		return c.isVerifiedDataType(x.Elem())
 	case *types.Map:
 		return c.isMapKeyType(x.Key()) && c.isVerifiedDataType(x.Elem())
 	case *types.Chan:
-		return c.isVerifiedDataType(x.Elem())
+		return isEmptyStruct(x.Elem()) || c.isVerifiedDataType(x.Elem())
 	}
 	return false
 }
@@ -157,7 +165,7 @@ func retModeMatchesRole(m loader.RetMode, r Role) bool {
 // invokeExternal validates an external package function or external opaque-type method call.
 // If recvExpr is non-nil, it is prepended as argument 0 and symbol is "Type.Method".
 // dsts is nil for statement/go/defer calls, or the LHS targets (nil element = `_` discard).
-func (c *checker) invokeExternal(call *ast.CallExpr, pkgPath, symbol string, fn *types.Func, recvExpr ast.Expr, spawn bool, dsts []types.Object) loader.Boundary {
+func (c *checker) invokeExternal(call *ast.CallExpr, pkgPath, symbol string, fn *types.Func, recvExpr ast.Expr, spawn bool, dsts []types.Object, expectedTypes []types.Type) loader.Boundary {
 	if call.Ellipsis.IsValid() {
 		c.reject(call, "S12", "variadic expansion is not supported")
 	}
@@ -188,13 +196,17 @@ func (c *checker) invokeExternal(call *ast.CallExpr, pkgPath, symbol string, fn 
 		c.reject(call, "S20", "launching external call "+pkgPath+"."+symbol+" requires allow_spawn in boundary contract")
 	}
 
-	sig := fn.Type().(*types.Signature)
+	var sig *types.Signature
+	if fn != nil {
+		sig = fn.Type().(*types.Signature)
+	}
 	ext := ExternalCall{
 		Site:       int(call.Pos()),
 		BoundaryID: contract.ID,
 		Package:    pkgPath,
 		Symbol:     symbol,
 		Spawn:      spawn,
+		FuncIndex:  c.currentFunc,
 	}
 
 	for j, arg := range allArgs {
@@ -214,7 +226,7 @@ func (c *checker) invokeExternal(call *ast.CallExpr, pkgPath, symbol string, fn 
 			paramIdx = j - 1
 		}
 		var paramType types.Type
-		if paramIdx >= 0 {
+		if sig != nil && paramIdx >= 0 {
 			if sig.Variadic() && paramIdx >= sig.Params().Len()-1 {
 				paramType = types.Unalias(sig.Params().At(sig.Params().Len() - 1).Type().(*types.Slice).Elem())
 			} else if paramIdx < sig.Params().Len() {
@@ -251,8 +263,7 @@ func (c *checker) invokeExternal(call *ast.CallExpr, pkgPath, symbol string, fn 
 				if spawn {
 					c.reject(arg, "S14", "private references cannot cross a goroutine boundary")
 				}
-				v := c.variable(arg)
-				c.emit(".atom (.alias " + c.reg(v) + " " + temporary(c.prog, v, arg.Pos()) + ")")
+				c.emitArgTransfer(arg, false)
 			}
 		case loader.ArgBorrow:
 			if r != Private {
@@ -261,25 +272,19 @@ func (c *checker) invokeExternal(call *ast.CallExpr, pkgPath, symbol string, fn 
 			if spawn {
 				c.reject(arg, "S14", "private references cannot cross a goroutine boundary")
 			}
-			v := c.variable(arg)
-			c.emit(".atom (.alias " + c.reg(v) + " " + temporary(c.prog, v, arg.Pos()) + ")")
+			c.emitArgTransfer(arg, false)
 		case loader.ArgChannel, loader.ArgShared:
 			if r != Channel {
 				c.reject(arg, "S20", "boundary contract requires a channel or shared opaque handle")
 			}
-			v := c.variable(arg)
-			if spawn {
-				c.transfer(v, arg.Pos())
-			} else {
-				c.emit(".atom (.alias " + c.reg(v) + " " + temporary(c.prog, v, arg.Pos()) + ")")
-			}
+			c.emitArgTransfer(arg, spawn)
 		default:
 			c.reject(arg, "S20", "unsupported boundary argument mode")
 		}
 	}
 
 	if len(dsts) > 0 {
-		if sig.Results().Len() != len(dsts) {
+		if sig != nil && sig.Results().Len() != len(dsts) {
 			c.reject(call, "S13", "external call result count does not match assignment")
 		}
 		if len(contract.Returns) != len(dsts) {
@@ -287,15 +292,45 @@ func (c *checker) invokeExternal(call *ast.CallExpr, pkgPath, symbol string, fn 
 		}
 		retRoles := make([]Role, len(dsts))
 		for i, dst := range dsts {
-			retType := sig.Results().At(i).Type()
-			if !c.isVerifiedType(retType) {
-				c.reject(call, "S20", "external return type is outside the verified type grammar")
+			if sig != nil {
+				retType := sig.Results().At(i).Type()
+				if !c.isVerifiedType(retType) {
+					c.reject(call, "S20", "external return type is outside the verified type grammar")
+				}
 			}
 			if dst == nil {
 				retRoles[i] = Value
 				continue
 			}
 			rr := roleOf(c.prog, dst.Type())
+			if !retModeMatchesRole(contract.Returns[i], rr) {
+				c.reject(call, "S20", "external return role does not match boundary contract for "+pkgPath+"."+symbol)
+			}
+			retRoles[i] = rr
+		}
+		ext.ReturnRoles = retRoles
+	} else if len(expectedTypes) > 0 {
+		if hasAnyFallibleRet(contract) {
+			c.reject(call, "S20", "fallible external call "+pkgPath+"."+symbol+" must be assigned and checked with err == nil")
+		}
+		if sig != nil && sig.Results().Len() != len(expectedTypes) {
+			c.reject(call, "S13", "external call result count does not match context")
+		}
+		if len(contract.Returns) != len(expectedTypes) {
+			c.reject(call, "S20", "external call result count does not match boundary contract")
+		}
+		retRoles := make([]Role, len(expectedTypes))
+		for i, et := range expectedTypes {
+			if sig != nil {
+				retType := sig.Results().At(i).Type()
+				if !c.isVerifiedType(retType) {
+					c.reject(call, "S20", "external return type is outside the verified type grammar")
+				}
+				if ot, key, ok := c.prog.MatchOpaqueType(retType); ok {
+					c.usedOpaques[key] = ot
+				}
+			}
+			rr := roleOf(c.prog, et)
 			if !retModeMatchesRole(contract.Returns[i], rr) {
 				c.reject(call, "S20", "external return role does not match boundary contract for "+pkgPath+"."+symbol)
 			}
@@ -309,6 +344,26 @@ func (c *checker) invokeExternal(call *ast.CallExpr, pkgPath, symbol string, fn 
 	return contract
 }
 
+func (c *checker) emitArgTransfer(arg ast.Expr, spawn bool) {
+	switch a := un(arg).(type) {
+	case *ast.Ident:
+		v, ok := c.info.ObjectOf(a).(*types.Var)
+		if ok && !v.IsField() && c.handle(v.Type()) {
+			if spawn {
+				c.transfer(v, arg.Pos())
+			} else {
+				c.emit(".atom (.alias " + c.reg(v) + " " + temporary(c.prog, v, arg.Pos()) + ")")
+			}
+		}
+	case *ast.SelectorExpr:
+		if spawn {
+			if base, _, ok := c.isStructFieldHandle(a); ok {
+				c.transfer(base, a.Pos())
+			}
+		}
+	}
+}
+
 func (c *checker) resolveCallback(arg ast.Expr) *types.Func {
 	c.visited[un(arg)] = true
 	switch n := un(arg).(type) {
@@ -320,22 +375,56 @@ func (c *checker) resolveCallback(arg ast.Expr) *types.Func {
 		return fn
 	case *ast.SelectorExpr:
 		c.visited[n] = true
-		pkgID, ok := un(n.X).(*ast.Ident)
-		if !ok {
-			c.reject(arg, "S20", "callback argument must be a top-level verified internal function (no bound methods)")
+		if pkgID, ok := un(n.X).(*ast.Ident); ok {
+			if _, ok := c.info.Uses[pkgID].(*types.PkgName); ok {
+				fn, ok := c.info.Uses[n.Sel].(*types.Func)
+				if !ok || !c.isInternalPkg(fn.Pkg()) {
+					c.reject(arg, "S20", "callback argument must be a top-level verified internal function")
+				}
+				return fn
+			}
 		}
-		if _, ok := c.info.Uses[pkgID].(*types.PkgName); !ok {
-			c.reject(arg, "S20", "callback argument must be a top-level verified internal function (no bound methods)")
+		sel := c.info.Selections[n]
+		if sel == nil || sel.Kind() != types.MethodVal {
+			c.reject(arg, "S20", "callback argument must be a top-level function or bound value/shared method")
 		}
-		fn, ok := c.info.Uses[n.Sel].(*types.Func)
+		fn, ok := sel.Obj().(*types.Func)
 		if !ok || !c.isInternalPkg(fn.Pkg()) {
-			c.reject(arg, "S20", "callback argument must be a top-level verified internal function")
+			c.reject(arg, "S20", "callback method must belong to an internal verified package")
+		}
+		recv := c.variable(n.X)
+		c.requireReady(recv, n.X)
+		sig := fn.Type().(*types.Signature)
+		if !types.Identical(types.Unalias(recv.Type()), types.Unalias(sig.Recv().Type())) {
+			c.reject(n.X, "S20", "method callback receiver must match declared receiver type without implicit addressing")
+		}
+		r := roleOf(c.prog, recv.Type())
+		if r == Private {
+			c.reject(n.X, "S14", "method callback cannot capture a private or confined receiver; use a value or shared-struct receiver")
+		}
+		if r == Value && isSequence(recv.Type()) {
+			c.reject(n.X, "S20", "method callback receiver cannot be a sequence type")
+		}
+		if r == Channel {
+			c.transfer(recv, n.Pos())
+		} else {
+			c.touch(recv, ".direct", nil, false)
 		}
 		return fn
 	default:
-		c.reject(arg, "S20", "closures cannot be passed as callbacks; use a top-level verified function")
+		c.reject(arg, "S20", "closures cannot be passed as callbacks; use a top-level verified function or bound value/shared method")
 		return nil
 	}
+}
+
+func hasAnyFallibleRet(b loader.Boundary) bool {
+	for _, r := range b.Returns {
+		switch r {
+		case loader.RetFallibleHandle, loader.RetFallibleChannel, loader.RetFallibleShared:
+			return true
+		}
+	}
+	return false
 }
 
 func (c *checker) finalizeBoundaries() {

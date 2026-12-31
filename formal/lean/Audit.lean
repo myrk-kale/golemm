@@ -21,8 +21,10 @@ import Golemm.Examples
 #print axioms Golemm.Frontend.goExtCall_recorded
 #print axioms Golemm.Frontend.deferCall_recorded
 #print axioms Golemm.Frontend.deferExtCall_recorded
+#print axioms Golemm.Frontend.methodCallback_no_private_capture
 #print axioms Golemm.Frontend.goCall_no_private_escape
 #print axioms Golemm.Frontend.goExtCall_no_private_escape
 #print axioms Golemm.Frontend.callbacks_verified
 #print axioms Golemm.Frontend.frontend_sound
 #print axioms Golemm.Frontend.translation_valid
+#print axioms Golemm.Frontend.func_translation_valid

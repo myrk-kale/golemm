@@ -19,8 +19,10 @@ import (
 )
 
 type Artifact struct {
-	LeanSProg string
-	SHA256    string
+	LeanSProg      string
+	FuncASTs       []string
+	BoundariesLean string
+	SHA256         string
 }
 
 type serializer struct {
@@ -88,10 +90,13 @@ func Build(prog *loader.Program) (out Artifact, err error) {
 		}
 	}
 	boundaries := s.encodeBoundaries()
-	lean := fmt.Sprintf("⟨[%s],[%s]⟩", strings.Join(funcs, ","), strings.Join(boundaries, ","))
+	boundariesLean := "[" + strings.Join(boundaries, ",") + "]"
+	lean := fmt.Sprintf("⟨[%s],%s⟩", strings.Join(funcs, ","), boundariesLean)
 	return Artifact{
-		LeanSProg: lean,
-		SHA256:    fmt.Sprintf("%x", sha256.Sum256([]byte(lean))),
+		LeanSProg:      lean,
+		FuncASTs:       funcs,
+		BoundariesLean: boundariesLean,
+		SHA256:         fmt.Sprintf("%x", sha256.Sum256([]byte(lean))),
 	}, nil
 }
 
@@ -108,7 +113,7 @@ func (s *serializer) verifyCoverage(f *ast.File) {
 				return true
 			}
 		case *ast.UnaryExpr:
-			if x.Op != token.ARROW {
+			if x.Op != token.ARROW && x.Op != token.AND {
 				return true
 			}
 		case *ast.SelectorExpr:
@@ -225,7 +230,80 @@ func (s *serializer) keyTag(t types.Type) string {
 
 func tag(t types.Type) string { return strconv.Itoa(int(types.Unalias(t).(*types.Basic).Kind())) }
 
+func isEmptyStruct(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	st, ok := types.Unalias(t).(*types.Struct)
+	return ok && st.NumFields() == 0
+}
+
+func (s *serializer) structRole(t types.Type) (int, bool) {
+	return s.structRoleSeen(t, nil)
+}
+
+func (s *serializer) structRoleSeen(t types.Type, seen map[*types.Named]bool) (int, bool) {
+	n, ok := types.Unalias(t).(*types.Named)
+	if !ok || !s.isInternalPkg(n.Obj().Pkg()) {
+		return 0, false
+	}
+	st, ok := n.Underlying().(*types.Struct)
+	if !ok || st.NumFields() == 0 {
+		return 0, false
+	}
+	if seen[n] {
+		return 1, true
+	}
+	if seen == nil {
+		seen = make(map[*types.Named]bool)
+	}
+	seen[n] = true
+	defer delete(seen, n)
+
+	hasChannel := false
+	for i := 0; i < st.NumFields(); i++ {
+		fr := s.typeRoleSeen(st.Field(i).Type(), seen)
+		switch fr {
+		case 1, 3:
+			return 1, true
+		case 2:
+			hasChannel = true
+		}
+	}
+	if hasChannel {
+		return 2, true
+	}
+	return 0, true
+}
+
+func (s *serializer) isHandleType(t types.Type) bool {
+	if t == nil || isErrorType(t) {
+		return false
+	}
+	r := s.typeRole(t)
+	return r == 1 || r == 2
+}
+
+func (s *serializer) fieldDataShape(t types.Type) string {
+	if s.isHandleType(t) {
+		return "(.atom 50)"
+	}
+	return s.dataShape(t)
+}
+
+func (s *serializer) structDataShape(x *types.Named) string {
+	st := x.Underlying().(*types.Struct)
+	fields := s.fieldDataShape(st.Field(st.NumFields() - 1).Type())
+	for i := st.NumFields() - 2; i >= 0; i-- {
+		fields = "(.pair " + s.fieldDataShape(st.Field(i).Type()) + " " + fields + ")"
+	}
+	return fmt.Sprintf("(.pair (.atom %d) %s)", 100+int(x.Obj().Pos()), fields)
+}
+
 func (s *serializer) dataShape(t types.Type) string {
+	if isEmptyStruct(t) {
+		return "(.atom 98)"
+	}
 	if isErrorType(t) {
 		return "(.atom 99)"
 	}
@@ -247,12 +325,7 @@ func (s *serializer) dataShape(t types.Type) string {
 			}
 			return fmt.Sprintf("(.atom %d)", 100+int(x.Obj().Pos()))
 		}
-		st := x.Underlying().(*types.Struct)
-		fields := s.dataShape(st.Field(st.NumFields() - 1).Type())
-		for i := st.NumFields() - 2; i >= 0; i-- {
-			fields = "(.pair " + s.dataShape(st.Field(i).Type()) + " " + fields + ")"
-		}
-		return fmt.Sprintf("(.pair (.atom %d) %s)", 100+int(x.Obj().Pos()), fields)
+		return s.structDataShape(x)
 	default:
 		panic("unsupported data shape in frontend: " + t.String())
 	}
@@ -270,6 +343,9 @@ func fieldPath(st *types.Struct, index int) []bool {
 }
 
 func (s *serializer) shape(t types.Type) (string, string) {
+	if isEmptyStruct(t) {
+		return ".local", "(.atom 98)"
+	}
 	if isErrorType(t) {
 		return ".local", "(.atom 99)"
 	}
@@ -286,6 +362,11 @@ func (s *serializer) shape(t types.Type) (string, string) {
 	}
 	switch x := types.Unalias(t).(type) {
 	case *types.Pointer:
+		if n, ok := types.Unalias(x.Elem()).(*types.Named); ok {
+			if _, isSt := n.Underlying().(*types.Struct); isSt {
+				return ".cell", s.structDataShape(n)
+			}
+		}
 		return ".cell", s.dataShape(x.Elem())
 	case *types.Slice:
 		return ".buffer", s.dataShape(x.Elem())
@@ -306,6 +387,16 @@ func (s *serializer) shape(t types.Type) (string, string) {
 		if b, ok := x.Underlying().(*types.Basic); ok && b.Kind() == types.String {
 			return ".text", s.dataShape(types.Typ[types.Uint8])
 		}
+		if sr, ok := s.structRole(x); ok {
+			switch sr {
+			case 1:
+				return ".cell", s.structDataShape(x)
+			case 2:
+				return ".channel", fmt.Sprintf("(.atom %d)", 100+int(x.Obj().Pos()))
+			default:
+				return ".local", s.structDataShape(x)
+			}
+		}
 	}
 	return ".local", s.dataShape(t)
 }
@@ -324,7 +415,11 @@ func encodePath(path []bool) string {
 }
 
 func (s *serializer) typeRole(t types.Type) int {
-	if isErrorType(t) {
+	return s.typeRoleSeen(t, nil)
+}
+
+func (s *serializer) typeRoleSeen(t types.Type, seen map[*types.Named]bool) int {
+	if t == nil || isErrorType(t) {
 		return 0
 	}
 	if ot, _, ok := s.prog.MatchOpaqueType(t); ok {
@@ -337,16 +432,19 @@ func (s *serializer) typeRole(t types.Type) int {
 			return 2
 		}
 	}
-	switch types.Unalias(t).(type) {
+	u := types.Unalias(t)
+	switch u.(type) {
 	case *types.Chan:
 		return 2
 	case *types.Signature:
 		return 3
 	case *types.Pointer, *types.Slice, *types.Map:
 		return 1
-	default:
-		return 0
 	}
+	if sr, ok := s.structRoleSeen(u, seen); ok {
+		return sr
+	}
+	return 0
 }
 
 func (s *serializer) encodeSignature(fn *types.Func) string {
@@ -447,10 +545,19 @@ func (s *serializer) isCountedLoop(n *ast.ForStmt) (types.Object, types.Object, 
 		return nil, nil, false
 	}
 	cmp, ok := un(n.Cond).(*ast.BinaryExpr)
-	if !ok || cmp.Op != token.LSS {
+	if !ok {
 		return nil, nil, false
 	}
-	id, ok := un(cmp.X).(*ast.Ident)
+	var idExpr, lenExpr ast.Expr
+	switch cmp.Op {
+	case token.LSS:
+		idExpr, lenExpr = cmp.X, cmp.Y
+	case token.GTR:
+		lenExpr, idExpr = cmp.X, cmp.Y
+	default:
+		return nil, nil, false
+	}
+	id, ok := un(idExpr).(*ast.Ident)
 	if !ok {
 		return nil, nil, false
 	}
@@ -458,7 +565,7 @@ func (s *serializer) isCountedLoop(n *ast.ForStmt) (types.Object, types.Object, 
 	if !ok || iObj.Type() != types.Typ[types.Int] {
 		return nil, nil, false
 	}
-	lenCall, ok := un(cmp.Y).(*ast.CallExpr)
+	lenCall, ok := un(lenExpr).(*ast.CallExpr)
 	if !ok || s.builtinName(lenCall) != "len" || len(lenCall.Args) != 1 {
 		return nil, nil, false
 	}
@@ -522,6 +629,10 @@ func (s *serializer) encodeStmt(st ast.Stmt) string {
 			dst := s.info.ObjectOf(id)
 			return fmt.Sprintf("(.assignVar %s %s)", s.encodeReg(dst), s.encodeRhs(n.Rhs[0]))
 		}
+		if base, ok := s.isFieldHandleWrite(n.Lhs[0]); ok {
+			s.visited[un(n.Lhs[0])] = true
+			return fmt.Sprintf("(.assignFieldHandle %s %d %s %d)", s.encodeReg(base), n.Lhs[0].Pos(), s.encodeExpr(n.Rhs[0]), n.Rhs[0].Pos())
+		}
 		rhs := s.encodeExpr(n.Rhs[0])
 		lhs := s.encodeLVal(n.Lhs[0], nil)
 		return fmt.Sprintf("(.assignLVal %s %s)", lhs, rhs)
@@ -548,6 +659,23 @@ func (s *serializer) encodeStmt(st ast.Stmt) string {
 		val := s.encodeExpr(n.Value)
 		return fmt.Sprintf("(.send %s %s)", s.encodeReg(ch), val)
 	case *ast.ReturnStmt:
+		if len(n.Results) == 1 {
+			if call, ok := un(n.Results[0]).(*ast.CallExpr); ok && !s.info.Types[call.Fun].IsType() && s.builtinName(call) == "" {
+				if tuple, ok := s.info.TypeOf(call).(*types.Tuple); ok && tuple.Len() > 1 {
+					t := s.resolveCallTarget(call)
+					args := s.encodeArgs(t.recvExpr, call.Args)
+					if t.internal {
+						return fmt.Sprintf("(.retCall %s %s)", s.encodeSignature(t.fn), args)
+					}
+					bid := s.recordExternalBoundary(t)
+					retRoles := make([]string, tuple.Len())
+					for i := 0; i < tuple.Len(); i++ {
+						retRoles[i] = strconv.Itoa(s.typeRole(tuple.At(i).Type()))
+					}
+					return fmt.Sprintf("(.retExtCall %d %s [%s])", bid, args, strings.Join(retRoles, ","))
+				}
+			}
+		}
 		return fmt.Sprintf("(.ret %s)", s.encodeExprList(n.Results))
 	case *ast.IfStmt:
 		cond := s.encodeExpr(n.Cond)
@@ -731,8 +859,7 @@ func (s *serializer) encodeBuiltinStmt(call *ast.CallExpr) (string, bool) {
 	case "copy":
 		s.visited[call] = true
 		dstSlice := s.variable(call.Args[0])
-		srcArg := fmt.Sprintf("⟨%s,%d⟩", s.encodeExpr(call.Args[1]), call.Args[1].Pos())
-		return fmt.Sprintf("(.copyStmt %s %d %s)", s.encodeReg(dstSlice), call.Args[0].Pos(), srcArg), true
+		return fmt.Sprintf("(.copyStmt %s %d %s %d)", s.encodeReg(dstSlice), call.Args[0].Pos(), s.encodeExpr(call.Args[1]), call.Args[1].Pos()), true
 	}
 	return "", false
 }
@@ -745,8 +872,79 @@ type callTarget struct {
 	recvExpr ast.Expr
 }
 
+func (s *serializer) isStructFieldHandle(sel *ast.SelectorExpr) (types.Object, int, bool) {
+	info := s.info.Selections[sel]
+	if info == nil || info.Kind() != types.FieldVal || len(info.Index()) != 1 {
+		return nil, 0, false
+	}
+	id, ok := un(sel.X).(*ast.Ident)
+	if !ok {
+		return nil, 0, false
+	}
+	base, ok := s.info.ObjectOf(id).(*types.Var)
+	if !ok || base.IsField() {
+		return nil, 0, false
+	}
+	baseType := types.Unalias(base.Type())
+	fieldType := s.info.TypeOf(sel)
+	if sr, ok := s.structRole(baseType); ok {
+		if sr == 2 {
+			return base, s.typeRole(fieldType), true
+		}
+		if sr == 1 && s.isHandleType(fieldType) {
+			return base, s.typeRole(fieldType), true
+		}
+	}
+	if pt, ok := baseType.(*types.Pointer); ok {
+		if sr, ok := s.structRole(pt.Elem()); ok && sr == 1 && s.isHandleType(fieldType) {
+			return base, s.typeRole(fieldType), true
+		}
+	}
+	return nil, 0, false
+}
+
+func (s *serializer) isFieldHandleWrite(lhs ast.Expr) (types.Object, bool) {
+	sel, ok := un(lhs).(*ast.SelectorExpr)
+	if !ok {
+		return nil, false
+	}
+	info := s.info.Selections[sel]
+	if info == nil || info.Kind() != types.FieldVal || len(info.Index()) != 1 {
+		return nil, false
+	}
+	id, ok := un(sel.X).(*ast.Ident)
+	if !ok {
+		return nil, false
+	}
+	base, ok := s.info.ObjectOf(id).(*types.Var)
+	if !ok || base.IsField() {
+		return nil, false
+	}
+	baseType := types.Unalias(base.Type())
+	fieldType := s.info.TypeOf(sel)
+	if sr, ok := s.structRole(baseType); ok && sr == 1 && s.isHandleType(fieldType) {
+		return base, true
+	}
+	if pt, ok := baseType.(*types.Pointer); ok {
+		if sr, ok := s.structRole(pt.Elem()); ok && sr == 1 && s.isHandleType(fieldType) {
+			return base, true
+		}
+	}
+	return nil, false
+}
+
 func (s *serializer) resolveCallTarget(call *ast.CallExpr) callTarget {
 	s.visited[call] = true
+	if len(call.Args) == 0 {
+		if _, key, ok := s.prog.MatchOpaqueType(s.info.TypeOf(call.Fun)); ok && key == (loader.OpaqueKey{Package: "context", Name: "CancelFunc"}) {
+			return callTarget{
+				internal: false,
+				pkgPath:  "context",
+				symbol:   "CancelFunc.Call",
+				recvExpr: call.Fun,
+			}
+		}
+	}
 	switch fnExpr := un(call.Fun).(type) {
 	case *ast.Ident:
 		fn, ok := s.info.Uses[fnExpr].(*types.Func)
@@ -801,11 +999,11 @@ func (s *serializer) encodeArgs(recv ast.Expr, args []ast.Expr) string {
 		all = append(all, recv)
 	}
 	all = append(all, args...)
-	out := make([]string, len(all))
-	for i, arg := range all {
-		out[i] = fmt.Sprintf("⟨%s,%d⟩", s.encodeArgExpr(arg), arg.Pos())
+	out := ".nil"
+	for i := len(all) - 1; i >= 0; i-- {
+		out = fmt.Sprintf("(.cons %s %d %s)", s.encodeArgExpr(all[i]), all[i].Pos(), out)
 	}
-	return "[" + strings.Join(out, ",") + "]"
+	return out
 }
 
 func (s *serializer) encodeArgExpr(e ast.Expr) string {
@@ -823,6 +1021,13 @@ func (s *serializer) encodeArgExpr(e ast.Expr) string {
 					s.visited[n] = true
 					return fmt.Sprintf("(.funcRef %s)", s.encodeSignature(fn))
 				}
+			}
+		}
+		if sel := s.info.Selections[n]; sel != nil && sel.Kind() == types.MethodVal {
+			if fn, ok := sel.Obj().(*types.Func); ok && s.isInternalPkg(fn.Pkg()) {
+				s.visited[n] = true
+				recv := s.variable(n.X)
+				return fmt.Sprintf("(.methodCallback %s %d %s)", s.encodeReg(recv), n.Pos(), s.encodeSignature(fn))
 			}
 		}
 	}
@@ -1023,8 +1228,7 @@ func (s *serializer) encodeRhs(e ast.Expr) string {
 			return fmt.Sprintf("(.append %s %s)", s.encodeReg(src), elems)
 		case "copy":
 			dstSlice := s.variable(n.Args[0])
-			srcArg := fmt.Sprintf("⟨%s,%d⟩", s.encodeExpr(n.Args[1]), n.Args[1].Pos())
-			return fmt.Sprintf("(.copySlice %s %d %s)", s.encodeReg(dstSlice), n.Args[0].Pos(), srcArg)
+			return fmt.Sprintf("(.copySlice %s %d %s %d)", s.encodeReg(dstSlice), n.Args[0].Pos(), s.encodeExpr(n.Args[1]), n.Args[1].Pos())
 		case "len", "cap", "min", "max":
 			return fmt.Sprintf("(.pure %s)", s.encodeExpr(n))
 		default:
@@ -1063,11 +1267,27 @@ func (s *serializer) encodeExpr(e ast.Expr) string {
 			s.abort(n, "unsupported identifier in expression")
 		}
 	case *ast.BasicLit:
-		if n.Kind == token.INT && n.Value == "0" {
-			return ".zeroLit"
+		if n.Kind == token.INT {
+			if n.Value == "0" {
+				return ".zeroLit"
+			}
+			if n.Value == "1" {
+				return ".oneLit"
+			}
 		}
 		return ".constVal"
 	case *ast.UnaryExpr:
+		if n.Op == token.AND {
+			lit, ok := un(n.X).(*ast.CompositeLit)
+			if !ok {
+				s.abort(n, "unsupported address-of expression")
+			}
+			oc, _, _, ok := s.prog.MatchOpaqueConstructor(s.info.TypeOf(n))
+			if !ok {
+				s.abort(n, "undeclared opaque constructor")
+			}
+			return s.encodeOpaqueConstructor(n, lit, oc)
+		}
 		return fmt.Sprintf("(.unary %s)", s.encodeExpr(n.X))
 	case *ast.BinaryExpr:
 		op := ".other"
@@ -1076,20 +1296,10 @@ func (s *serializer) encodeExpr(e ast.Expr) string {
 			if isFloatType(s.info.TypeOf(n.X)) {
 				op = ".other"
 			} else {
-				v := s.info.Types[n.Y].Value
-				if v != nil && v.Kind() == constant.Int && constant.Sign(v) != 0 {
-					op = ".divNonZero"
-				} else {
-					op = ".divUnchecked"
-				}
+				op = s.encodeDivOp(n.Y)
 			}
 		case token.REM:
-			v := s.info.Types[n.Y].Value
-			if v != nil && v.Kind() == constant.Int && constant.Sign(v) != 0 {
-				op = ".divNonZero"
-			} else {
-				op = ".divUnchecked"
-			}
+			op = s.encodeDivOp(n.Y)
 		case token.SHL, token.SHR:
 			if isUnsignedType(s.info.TypeOf(n.Y)) {
 				op = ".other"
@@ -1105,6 +1315,10 @@ func (s *serializer) encodeExpr(e ast.Expr) string {
 			op = ".leq"
 		case token.LSS:
 			op = ".lss"
+		case token.GEQ:
+			op = ".geq"
+		case token.GTR:
+			op = ".gtr"
 		case token.EQL:
 			op = ".eql"
 		case token.NEQ:
@@ -1129,6 +1343,14 @@ func (s *serializer) encodeExpr(e ast.Expr) string {
 			return fmt.Sprintf("(.errMsg %s)", s.encodeReg(errVar))
 		}
 		switch s.builtinName(n) {
+		case "new":
+			return fmt.Sprintf("(.allocExpr .structNil %d)", s.typeRole(s.info.TypeOf(n)))
+		case "make":
+			argExpr := ".structNil"
+			if len(n.Args) == 2 && s.info.Types[un(n.Args[1])].Value == nil {
+				argExpr = s.encodeExpr(n.Args[1])
+			}
+			return fmt.Sprintf("(.allocExpr %s %d)", argExpr, s.typeRole(s.info.TypeOf(n)))
 		case "len":
 			return fmt.Sprintf("(.lenOf %s)", s.encodeReg(s.variable(n.Args[0])))
 		case "cap":
@@ -1136,37 +1358,135 @@ func (s *serializer) encodeExpr(e ast.Expr) string {
 		case "min", "max":
 			return s.encodeExprList(n.Args)
 		default:
-			s.abort(n, "unsupported call in pure expression")
+			t := s.resolveCallTarget(n)
+			args := s.encodeArgs(t.recvExpr, n.Args)
+			retRole := s.typeRole(s.info.TypeOf(n))
+			if t.internal {
+				return fmt.Sprintf("(.callExpr %s %s %d)", s.encodeSignature(t.fn), args, retRole)
+			}
+			bid := s.recordExternalBoundary(t)
+			return fmt.Sprintf("(.extCallExpr %d %s %d)", bid, args, retRole)
 		}
 	case *ast.SelectorExpr:
 		if pkgID, ok := un(n.X).(*ast.Ident); ok {
-			if _, ok := s.info.Uses[pkgID].(*types.PkgName); ok {
-				if _, ok := s.info.Uses[n.Sel].(*types.Const); ok {
+			if pkgName, ok := s.info.Uses[pkgID].(*types.PkgName); ok {
+				switch obj := s.info.Uses[n.Sel].(type) {
+				case *types.Const:
 					return ".constVal"
+				case *types.Var:
+					if b, ok := s.prog.MatchReadOnlyGlobal(pkgName.Imported().Path(), obj.Name()); ok {
+						key := loader.BoundaryKey{Package: b.Package, Symbol: b.Symbol}
+						s.usedBoundaries[key] = b
+						return fmt.Sprintf("(.extCallExpr %d .nil %d)", b.ID, s.typeRole(s.info.TypeOf(n)))
+					}
+					s.abort(n, "non-constant package selector in expression")
+				default:
+					s.abort(n, "non-constant package selector in expression")
 				}
-				s.abort(n, "non-constant package selector in expression")
 			}
+		}
+		if of, _, _, ok := s.prog.MatchOpaqueField(s.info.TypeOf(n.X), n.Sel.Name); ok {
+			key := loader.BoundaryKey{Package: of.Boundary.Package, Symbol: of.Boundary.Symbol}
+			s.usedBoundaries[key] = of.Boundary
+			args := fmt.Sprintf("(.cons %s %d .nil)", s.encodeExpr(n.X), n.X.Pos())
+			return fmt.Sprintf("(.extCallExpr %d %s %d)", of.Boundary.ID, args, s.typeRole(s.info.TypeOf(n)))
+		}
+		if base, role, ok := s.isStructFieldHandle(n); ok {
+			return fmt.Sprintf("(.fieldHandle %s %d %d)", s.encodeReg(base), n.Pos(), role)
 		}
 		return s.encodeReadAccess(n, nil)
 	case *ast.StarExpr, *ast.IndexExpr:
 		return s.encodeReadAccess(n, nil)
 	case *ast.CompositeLit:
-		if sel, ok := un(n.Type).(*ast.SelectorExpr); ok {
-			s.visited[sel] = true
+		if n.Type != nil {
+			ast.Inspect(n.Type, func(x ast.Node) bool {
+				if x != nil {
+					s.visited[x] = true
+				}
+				return true
+			})
 		}
-		fields := ".structNil"
-		for i := len(n.Elts) - 1; i >= 0; i-- {
-			kv, ok := n.Elts[i].(*ast.KeyValueExpr)
-			if !ok {
-				s.abort(n.Elts[i], "expected keyed struct literal field")
+		litType := types.Unalias(s.info.TypeOf(n))
+		switch litType.(type) {
+		case *types.Slice:
+			elems := ".nil"
+			for i := len(n.Elts) - 1; i >= 0; i-- {
+				elems = fmt.Sprintf("(.cons %s %d %s)", s.encodeExpr(n.Elts[i]), n.Elts[i].Pos(), elems)
 			}
-			fields = fmt.Sprintf("(.structCons %s %s)", s.encodeExpr(kv.Value), fields)
+			return fmt.Sprintf("(.sliceLit %s)", elems)
+		case *types.Map:
+			entries := ".nil"
+			for i := len(n.Elts) - 1; i >= 0; i-- {
+				kv, ok := n.Elts[i].(*ast.KeyValueExpr)
+				if !ok {
+					s.abort(n.Elts[i], "expected key: value in map literal")
+				}
+				entries = fmt.Sprintf("(.cons %s %d %s)", s.encodeExpr(kv.Value), kv.Value.Pos(), entries)
+				entries = fmt.Sprintf("(.cons %s %d %s)", s.encodeExpr(kv.Key), kv.Key.Pos(), entries)
+			}
+			return fmt.Sprintf("(.mapLit %s)", entries)
+		default:
+			fields := ".nil"
+			for i := len(n.Elts) - 1; i >= 0; i-- {
+				kv, ok := n.Elts[i].(*ast.KeyValueExpr)
+				if !ok {
+					s.abort(n.Elts[i], "expected keyed struct literal field")
+				}
+				fields = fmt.Sprintf("(.cons %s %d %s)", s.encodeExpr(kv.Value), kv.Value.Pos(), fields)
+			}
+			return fmt.Sprintf("(.structLit %d %s)", s.typeRole(litType), fields)
 		}
-		return fields
 	default:
 		s.abort(e, "unsupported expression")
 	}
 	return ""
+}
+
+func (s *serializer) encodeDivOp(y ast.Expr) string {
+	v := s.info.Types[y].Value
+	if v != nil && v.Kind() == constant.Int && constant.Sign(v) != 0 {
+		return ".divNonZero"
+	}
+	if id, ok := un(y).(*ast.Ident); ok {
+		if vr, ok := s.info.Uses[id].(*types.Var); ok && !vr.IsField() {
+			return ".divVar"
+		}
+	}
+	return ".divUnchecked"
+}
+
+func (s *serializer) encodeOpaqueConstructor(n *ast.UnaryExpr, lit *ast.CompositeLit, oc loader.OpaqueConstructor) string {
+	s.visited[lit] = true
+	if lit.Type != nil {
+		ast.Inspect(lit.Type, func(x ast.Node) bool {
+			if x != nil {
+				s.visited[x] = true
+			}
+			return true
+		})
+	}
+	provided := make(map[string]ast.Expr, len(lit.Elts))
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			s.abort(elt, "expected keyed field in opaque constructor")
+		}
+		if keyID, ok := kv.Key.(*ast.Ident); ok {
+			provided[keyID.Name] = kv.Value
+		}
+	}
+	args := ".nil"
+	for i := len(oc.Fields) - 1; i >= 0; i-- {
+		f := oc.Fields[i]
+		if val, ok := provided[f.Name]; ok {
+			args = fmt.Sprintf("(.cons %s %d %s)", s.encodeExpr(val), val.Pos(), args)
+		} else {
+			args = fmt.Sprintf("(.cons .constVal 0 %s)", args)
+		}
+	}
+	key := loader.BoundaryKey{Package: oc.Boundary.Package, Symbol: oc.Boundary.Symbol}
+	s.usedBoundaries[key] = oc.Boundary
+	return fmt.Sprintf("(.extCallExpr %d %s %d)", oc.Boundary.ID, args, s.typeRole(s.info.TypeOf(n)))
 }
 
 func (s *serializer) encodeReadAccess(e ast.Expr, path []bool) string {
@@ -1201,6 +1521,9 @@ func (s *serializer) encodeReadAccess(e ast.Expr, path []bool) string {
 				s.abort(n.Index, "invalid constant index")
 			}
 			_ = s.encodeExpr(n.Index)
+			if _, isArr := types.Unalias(a.Type()).(*types.Array); !isArr && j == 0 && zeroLit(n.Index) {
+				return fmt.Sprintf("(.indexZero %s %s)", s.encodeReg(a), encodePath(path))
+			}
 			return fmt.Sprintf("(.indexConst %s %d %s)", s.encodeReg(a), j, encodePath(path))
 		}
 		i := s.variable(n.Index)
@@ -1245,6 +1568,9 @@ func (s *serializer) encodeLVal(e ast.Expr, path []bool) string {
 				s.abort(n.Index, "invalid constant index")
 			}
 			_ = s.encodeExpr(n.Index)
+			if _, isArr := types.Unalias(a.Type()).(*types.Array); !isArr && j == 0 && zeroLit(n.Index) {
+				return fmt.Sprintf("(.indexZero %s %s)", s.encodeReg(a), encodePath(path))
+			}
 			return fmt.Sprintf("(.indexConst %s %d %s)", s.encodeReg(a), j, encodePath(path))
 		}
 		i := s.variable(n.Index)
