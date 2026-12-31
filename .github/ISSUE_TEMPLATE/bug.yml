@@ -1,0 +1,26 @@
+name: Bug or false rejection
+description: Report a tool failure or a valid program rejected by golemm.
+body:
+  - type: markdown
+    attributes:
+      value: For false acceptances, use private vulnerability reporting instead.
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal example and commands
+      description: Remove secrets and private inputs.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and observed results
+      description: Include the exit status and relevant diagnostics.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: golemm version and target
+    validations:
+      required: true

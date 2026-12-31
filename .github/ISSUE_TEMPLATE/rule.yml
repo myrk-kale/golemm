@@ -1,0 +1,16 @@
+name: Language proposal
+description: Propose a change to the supported subset.
+body:
+  - type: textarea
+    id: example
+    attributes:
+      label: Small Go example and current rule
+    validations:
+      required: true
+  - type: textarea
+    id: proof
+    attributes:
+      label: Safety argument
+      description: Which access, alias or lifetime rules would need to change?
+    validations:
+      required: true
