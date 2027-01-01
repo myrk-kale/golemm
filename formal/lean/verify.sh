@@ -22,10 +22,16 @@ import sys
 
 required = {"Replay.certified", "Replay.linkage",
             "Frontend.boundariesVerified", "Frontend.goCall_recorded", "Frontend.goExtCall_recorded",
+            "Frontend.deferCall_recorded", "Frontend.deferExtCall_recorded",
+            "Frontend.sendMove_consumes_handle",
+            "Frontend.methodCallback_no_private_capture", "Frontend.closureCallback_no_private_capture",
             "Frontend.goCall_no_private_escape", "Frontend.goExtCall_no_private_escape",
-            "Frontend.frontend_sound", "Frontend.translation_valid",
+            "Frontend.callbacks_verified",
+            "Frontend.frontend_sound", "Frontend.translation_valid", "Frontend.func_translation_valid",
             "soundness", "SG", "transport", "publication",
-            "Examples.trafficSafe", "Examples.unsafeRejected", "siblings", "Examples.loopSafe",
+            "Examples.trafficSafe", "Examples.unsafeRejected",
+            "Examples.noUseAfterMove", "Examples.noMoveAfterAlias",
+            "siblings", "Examples.loopSafe",
             "fieldStore", "noMessageReference"}
 approved = {"propext", "Quot.sound", "Classical.choice"}
 output = pathlib.Path(sys.argv[1]).read_text()

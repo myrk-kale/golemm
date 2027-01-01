@@ -842,3 +842,190 @@ func TestBoundariesInitAndMultiPackageCLI(t *testing.T) {
 		t.Fatalf("expected 2 package certificates from ./..., got %d", len(certs))
 	}
 }
+
+func TestV05ProductionFeatures(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires Lean")
+	}
+	repoRoot, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	goMod := "module example.com/v05prod\n\ngo 1.26.0\n\nrequire github.com/myrk-kale/golemm v0.0.0\n\nreplace github.com/myrk-kale/golemm => " + repoRoot + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0600); err != nil {
+		t.Fatal(err)
+	}
+	src := `package main
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"slices"
+	"sync"
+
+	"github.com/myrk-kale/golemm/pkg/gsync"
+)
+
+type State struct {
+	Counts map[string]int
+	Total  int
+}
+
+type Result[T any] struct {
+	Value T
+	Size  int
+}
+
+func wrapResult[T any](v T, sz int) Result[T] {
+	return Result[T]{Value: v, Size: sz}
+}
+
+func worker(wg *sync.WaitGroup, jobs <-chan []byte, st *gsync.Locked[State]) {
+	defer wg.Done()
+	for frame := range jobs {
+		sum := sha256.Sum256(frame)
+		tag := fmt.Sprintf("%x", sum)
+		n := len(frame)
+		st.With(func(s *State) {
+			counts := s.Counts
+			counts[tag] = counts[tag] + 1
+			s.Total += n
+		})
+	}
+}
+
+func main() {
+	initState := State{Counts: make(map[string]int, 4), Total: 0}
+	locked := gsync.NewLocked(initState)
+	jobs := make(chan []byte, 4)
+	wg := new(sync.WaitGroup)
+	wg.Add(1)
+	go worker(wg, jobs, locked)
+
+	frame := make([]byte, 4)
+	binary.BigEndian.PutUint32(frame, 42)
+	jobs <- frame
+	close(jobs)
+	wg.Wait()
+
+	total := gsync.WithResult(locked, func(s *State) int {
+		return s.Total
+	})
+	xs := []int{3, 1, 2}
+	sorted := slices.Clone(xs)
+	slices.Sort(sorted)
+	res := wrapResult[int](total, len(sorted))
+	fmt.Println(res.Value, res.Size)
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cert := filepath.Join(dir, "v05.cert.json")
+	command(t, 0, "check", "-j", "2", "-o", cert, dir)
+	command(t, 0, "verify", "-j", "2", "-cert", cert, dir)
+}
+
+func TestModularVerificationCertificates(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires Lean")
+	}
+	root := t.TempDir()
+	libDir := filepath.Join(root, "vlib")
+	appDir := filepath.Join(root, "app")
+	if err := os.MkdirAll(libDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(appDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libDir, "go.mod"), []byte("module example.com/vlib\n\ngo 1.26.0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	libSrc := `package vlib
+
+type Summary struct {
+	Count int
+	Sum   int
+}
+
+func Aggregate(xs []int) Summary {
+	total := 0
+	for i := 0; i < len(xs); i++ {
+		total += xs[i]
+	}
+	return Summary{Count: len(xs), Sum: total}
+}
+
+func (s Summary) Average() int {
+	n := s.Count
+	if n == 0 {
+		return 0
+	}
+	return s.Sum / n
+}
+`
+	if err := os.WriteFile(filepath.Join(libDir, "vlib.go"), []byte(libSrc), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Certify the library package into golemm.cert.json inside its own directory.
+	libCert := filepath.Join(libDir, "golemm.cert.json")
+	command(t, 0, "check", "-o", libCert, libDir)
+	command(t, 0, "verify", "-cert", libCert, libDir)
+
+	// Build an application importing example.com/vlib with NO manual golemm.boundaries.json.
+	appGoMod := "module example.com/vapp\n\ngo 1.26.0\n\nrequire example.com/vlib v0.0.0\n\nreplace example.com/vlib => ../vlib\n"
+	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte(appGoMod), 0600); err != nil {
+		t.Fatal(err)
+	}
+	appSrc := `package main
+
+import (
+	"fmt"
+
+	"example.com/vlib"
+)
+
+func main() {
+	xs := []int{10, 20, 30}
+	s := vlib.Aggregate(xs)
+	avg := s.Average()
+	fmt.Println(s.Count, s.Sum, avg)
+}
+`
+	if err := os.WriteFile(filepath.Join(appDir, "main.go"), []byte(appSrc), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Auto-discovery of vlib/golemm.cert.json succeeds without manual boundaries!
+	appCert := filepath.Join(root, "app.cert.json")
+	command(t, 0, "check", "-o", appCert, appDir)
+	command(t, 0, "verify", "-cert", appCert, appDir)
+
+	// Explicit -dep-cert also works.
+	command(t, 0, "check", "-dep-cert", libCert, appDir)
+
+	// Tampering with vlib source after certification must fail closed!
+	if err := os.WriteFile(filepath.Join(libDir, "vlib.go"), []byte(libSrc+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	command(t, 1, "check", appDir)
+	command(t, 1, "check", "-dep-cert", libCert, appDir)
+
+	// Restore source and tamper with TheorySHA256 in golemm.cert.json: must fail closed!
+	if err := os.WriteFile(filepath.Join(libDir, "vlib.go"), []byte(libSrc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rawCert, err := os.ReadFile(libCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := bytes.Replace(rawCert, []byte(`"golemm/0.5"`), []byte(`"golemm/0.4"`), 1)
+	if err := os.WriteFile(libCert, tampered, 0600); err != nil {
+		t.Fatal(err)
+	}
+	command(t, 1, "check", appDir)
+}

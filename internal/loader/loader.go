@@ -53,6 +53,7 @@ const (
 	ArgData     ArgMode = "data"
 	ArgRead     ArgMode = "read"
 	ArgBorrow   ArgMode = "borrow"
+	ArgMove     ArgMode = "move"
 	ArgChannel  ArgMode = "channel"
 	ArgShared   ArgMode = "shared"
 	ArgCallback ArgMode = "callback"
@@ -101,7 +102,11 @@ func (b Boundary) FalliblePair() (int, int, bool) {
 }
 
 type Options struct {
-	BoundaryFile string
+	BoundaryFile         string
+	DepCerts             []string
+	ExpectedProfile      string
+	ExpectedLeanVersion  string
+	ExpectedTheorySHA256 string
 }
 
 type Package struct {
@@ -117,12 +122,14 @@ type Package struct {
 type Program struct {
 	Target             string
 	Toolchain          string
+	PackagePath        string
 	FileSet            *token.FileSet
 	Sizes              types.Sizes
 	Sources            []Source
 	Packages           []*Package
 	InternalByPkg      map[*types.Package]*Package
 	Dependencies       []Dependency
+	VerifiedDeps       []VerifiedDep
 	ExplicitBoundaries map[BoundaryKey]Boundary
 	OpaqueTypes        map[OpaqueKey]OpaqueType
 	OpaqueFields       map[OpaqueFieldKey]OpaqueField
@@ -186,10 +193,25 @@ type opaqueFieldSpecJSON struct {
 	ReviewRequired bool    `json:"review_required,omitempty"`
 }
 
+type opaqueConstructorFieldJSON struct {
+	Name string  `json:"name"`
+	Mode ArgMode `json:"mode"`
+}
+
+type opaqueConstructorSpecJSON struct {
+	Package        string                       `json:"package"`
+	TypeName       string                       `json:"type"`
+	Required       []string                     `json:"required,omitempty"`
+	Fields         []opaqueConstructorFieldJSON `json:"fields,omitempty"`
+	Return         RetMode                      `json:"return,omitempty"`
+	ReviewRequired bool                         `json:"review_required,omitempty"`
+}
+
 type boundaryFileJSON struct {
-	OpaqueTypes  []opaqueSpecJSON      `json:"opaque_types,omitempty"`
-	OpaqueFields []opaqueFieldSpecJSON `json:"opaque_fields,omitempty"`
-	Contracts    []boundarySpecJSON    `json:"contracts,omitempty"`
+	OpaqueTypes        []opaqueSpecJSON            `json:"opaque_types,omitempty"`
+	OpaqueFields       []opaqueFieldSpecJSON       `json:"opaque_fields,omitempty"`
+	OpaqueConstructors []opaqueConstructorSpecJSON `json:"opaque_constructors,omitempty"`
+	Contracts          []boundarySpecJSON          `json:"contracts,omitempty"`
 }
 
 type boundarySpecJSON struct {
@@ -207,67 +229,69 @@ func loadBoundaries(dir, explicit string) (
 	map[BoundaryKey]Boundary,
 	map[OpaqueKey]OpaqueType,
 	map[OpaqueFieldKey]OpaqueField,
+	map[OpaqueKey]OpaqueConstructor,
 	string,
 	error,
 ) {
 	boundaries := StdlibBoundaries()
 	opaques := StdlibOpaqueTypes()
 	opaqueFields := StdlibOpaqueFields()
+	opaqueCtors := StdlibOpaqueConstructors()
 	path := explicit
 	if path == "" {
 		candidate := filepath.Join(dir, DefaultBoundaryFile)
 		info, err := os.Lstat(candidate)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return boundaries, opaques, opaqueFields, "", nil
+				return boundaries, opaques, opaqueFields, opaqueCtors, "", nil
 			}
-			return nil, nil, nil, "", err
+			return nil, nil, nil, nil, "", err
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return nil, nil, nil, "", Diagnostic{DefaultBoundaryFile, "S20", "boundary file must be a regular file without symlinks"}
+			return nil, nil, nil, nil, "", Diagnostic{DefaultBoundaryFile, "S20", "boundary file must be a regular file without symlinks"}
 		}
 		path = candidate
 	} else {
 		info, err := os.Lstat(path)
 		if err != nil {
-			return nil, nil, nil, "", err
+			return nil, nil, nil, nil, "", err
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return nil, nil, nil, "", Diagnostic{path, "S20", "boundary file must be a regular file without symlinks"}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", "boundary file must be a regular file without symlinks"}
 		}
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, nil, "", err
+		return nil, nil, nil, nil, "", err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var cfg boundaryFileJSON
 	if err := dec.Decode(&cfg); err != nil {
-		return nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid boundary contract file: %v", err)}
+		return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid boundary contract file: %v", err)}
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return nil, nil, nil, "", Diagnostic{path, "S20", "unexpected trailing data in boundary contract file"}
+		return nil, nil, nil, nil, "", Diagnostic{path, "S20", "unexpected trailing data in boundary contract file"}
 	}
 	seenOpaques := make(map[OpaqueKey]bool, len(cfg.OpaqueTypes))
 	for _, spec := range cfg.OpaqueTypes {
 		if spec.ReviewRequired {
-			return nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("opaque type %s.%s has review_required: true; audit and remove review_required before verification", spec.Package, spec.Name)}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("opaque type %s.%s has review_required: true; audit and remove review_required before verification", spec.Package, spec.Name)}
 		}
 		if spec.Package == "" || spec.Name == "" {
-			return nil, nil, nil, "", Diagnostic{path, "S20", "opaque type requires non-empty package and type"}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", "opaque type requires non-empty package and type"}
 		}
 		if spec.Package == "unsafe" || spec.Package == "C" {
-			return nil, nil, nil, "", Diagnostic{path, "S02", "unsafe and C types cannot be contracted"}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S02", "unsafe and C types cannot be contracted"}
 		}
 		switch spec.Mode {
 		case OpaqueValue, OpaqueConfined, OpaqueShared:
 		default:
-			return nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid opaque type mode %q", spec.Mode)}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid opaque type mode %q", spec.Mode)}
 		}
 		key := OpaqueKey{Package: spec.Package, Name: spec.Name, Pointer: spec.Pointer}
 		if seenOpaques[key] {
-			return nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("duplicate opaque type %s.%s", spec.Package, spec.Name)}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("duplicate opaque type %s.%s", spec.Package, spec.Name)}
 		}
 		seenOpaques[key] = true
 		opaques[key] = OpaqueType{
@@ -282,27 +306,27 @@ func loadBoundaries(dir, explicit string) (
 	seenFields := make(map[OpaqueFieldKey]bool, len(cfg.OpaqueFields))
 	for _, spec := range cfg.OpaqueFields {
 		if spec.ReviewRequired {
-			return nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("opaque field %s.%s.%s has review_required: true; audit and remove review_required before verification", spec.Package, spec.TypeName, spec.Field)}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("opaque field %s.%s.%s has review_required: true; audit and remove review_required before verification", spec.Package, spec.TypeName, spec.Field)}
 		}
 		if spec.Package == "" || spec.TypeName == "" || spec.Field == "" {
-			return nil, nil, nil, "", Diagnostic{path, "S20", "opaque field requires non-empty package, type, and field"}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", "opaque field requires non-empty package, type, and field"}
 		}
 		if spec.Package == "unsafe" || spec.Package == "C" {
-			return nil, nil, nil, "", Diagnostic{path, "S02", "unsafe and C fields cannot be contracted"}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S02", "unsafe and C fields cannot be contracted"}
 		}
 		switch spec.ReceiverMode {
 		case ArgData, ArgBorrow, ArgShared:
 		default:
-			return nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid opaque field receiver_mode %q", spec.ReceiverMode)}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid opaque field receiver_mode %q", spec.ReceiverMode)}
 		}
 		switch spec.Return {
 		case RetData, RetError, RetFreshHandle, RetFreshChannel, RetFreshShared:
 		default:
-			return nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid opaque field return mode %q", spec.Return)}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid opaque field return mode %q", spec.Return)}
 		}
 		fkey := OpaqueFieldKey{Package: spec.Package, TypeName: spec.TypeName, Field: spec.Field}
 		if seenFields[fkey] {
-			return nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("duplicate opaque field %s.%s.%s", spec.Package, spec.TypeName, spec.Field)}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("duplicate opaque field %s.%s.%s", spec.Package, spec.TypeName, spec.Field)}
 		}
 		seenFields[fkey] = true
 		sym := spec.TypeName + "." + spec.Field
@@ -320,33 +344,88 @@ func loadBoundaries(dir, explicit string) (
 			},
 		}
 	}
+	seenCtors := make(map[OpaqueKey]bool, len(cfg.OpaqueConstructors))
+	for _, spec := range cfg.OpaqueConstructors {
+		if spec.ReviewRequired {
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("opaque constructor %s.%s has review_required: true; audit and remove review_required before verification", spec.Package, spec.TypeName)}
+		}
+		if spec.Package == "" || spec.TypeName == "" {
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", "opaque constructor requires non-empty package and type"}
+		}
+		if spec.Package == "unsafe" || spec.Package == "C" {
+			return nil, nil, nil, nil, "", Diagnostic{path, "S02", "unsafe and C constructors cannot be contracted"}
+		}
+		ret := spec.Return
+		if ret == "" {
+			ret = RetFreshHandle
+		}
+		switch ret {
+		case RetFreshHandle, RetFreshShared:
+		default:
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid opaque constructor return mode %q", ret)}
+		}
+		fields := make([]ConstructorField, 0, len(spec.Fields))
+		args := make([]ArgMode, 0, len(spec.Fields))
+		for _, f := range spec.Fields {
+			if f.Name == "" {
+				return nil, nil, nil, nil, "", Diagnostic{path, "S20", "opaque constructor field requires non-empty name"}
+			}
+			switch f.Mode {
+			case ArgData, ArgRead, ArgBorrow, ArgMove, ArgChannel, ArgShared, ArgCallback:
+			default:
+				return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid opaque constructor field mode %q", f.Mode)}
+			}
+			fields = append(fields, ConstructorField{Name: f.Name, Mode: f.Mode})
+			args = append(args, f.Mode)
+		}
+		ckey := OpaqueKey{Package: spec.Package, Name: spec.TypeName, Pointer: true}
+		if seenCtors[ckey] {
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("duplicate opaque constructor %s.%s", spec.Package, spec.TypeName)}
+		}
+		seenCtors[ckey] = true
+		sym := spec.TypeName + ".New"
+		opaqueCtors[ckey] = OpaqueConstructor{
+			Package:  spec.Package,
+			TypeName: spec.TypeName,
+			Required: append([]string(nil), spec.Required...),
+			Fields:   fields,
+			Boundary: Boundary{
+				ID:      BoundaryID(spec.Package, sym),
+				Package: spec.Package,
+				Symbol:  sym,
+				Args:    args,
+				Returns: []RetMode{ret},
+				Source:  "manifest",
+			},
+		}
+	}
 	seenContracts := make(map[BoundaryKey]bool, len(cfg.Contracts))
 	for _, spec := range cfg.Contracts {
 		if spec.ReviewRequired {
-			return nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("boundary contract %s.%s has review_required: true; audit and remove review_required before verification", spec.Package, spec.Symbol)}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("boundary contract %s.%s has review_required: true; audit and remove review_required before verification", spec.Package, spec.Symbol)}
 		}
 		if spec.Package == "" || spec.Symbol == "" {
-			return nil, nil, nil, "", Diagnostic{path, "S20", "boundary contract requires non-empty package and symbol"}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", "boundary contract requires non-empty package and symbol"}
 		}
 		if spec.Package == "unsafe" || spec.Package == "C" {
-			return nil, nil, nil, "", Diagnostic{path, "S02", "unsafe and C packages cannot be contracted"}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S02", "unsafe and C packages cannot be contracted"}
 		}
 		if spec.Variadic && len(spec.Args) == 0 {
-			return nil, nil, nil, "", Diagnostic{path, "S20", "variadic boundary contract requires at least one argument mode"}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", "variadic boundary contract requires at least one argument mode"}
 		}
 		for _, m := range spec.Args {
 			switch m {
 			case ArgData, ArgChannel, ArgShared, ArgCallback:
-			case ArgRead, ArgBorrow:
+			case ArgRead, ArgBorrow, ArgMove:
 				if spec.AllowSpawn {
-					return nil, nil, nil, "", Diagnostic{path, "S20", "allow_spawn cannot be combined with read or borrow handle arguments"}
+					return nil, nil, nil, nil, "", Diagnostic{path, "S20", "allow_spawn cannot be combined with read, borrow, or move handle arguments"}
 				}
 			default:
-				return nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid argument boundary mode %q", m)}
+				return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid argument boundary mode %q", m)}
 			}
 		}
 		if spec.Return != "" && len(spec.Returns) > 0 {
-			return nil, nil, nil, "", Diagnostic{path, "S20", "specify either return or returns, not both"}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", "specify either return or returns, not both"}
 		}
 		var rets []RetMode
 		if len(spec.Returns) > 0 {
@@ -364,15 +443,15 @@ func loadBoundaries(dir, explicit string) (
 			case RetFallibleHandle, RetFallibleChannel, RetFallibleShared:
 				fallibles++
 			default:
-				return nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid return boundary mode %q", r)}
+				return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("invalid return boundary mode %q", r)}
 			}
 		}
 		if fallibles > 1 || (fallibles == 1 && !hasErr) {
-			return nil, nil, nil, "", Diagnostic{path, "S20", "fallible return requires exactly one fallible handle paired with an error return"}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", "fallible return requires exactly one fallible handle paired with an error return"}
 		}
 		key := BoundaryKey{Package: spec.Package, Symbol: spec.Symbol}
 		if seenContracts[key] {
-			return nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("duplicate boundary contract for %s.%s", spec.Package, spec.Symbol)}
+			return nil, nil, nil, nil, "", Diagnostic{path, "S20", fmt.Sprintf("duplicate boundary contract for %s.%s", spec.Package, spec.Symbol)}
 		}
 		seenContracts[key] = true
 		boundaries[key] = Boundary{
@@ -386,7 +465,7 @@ func loadBoundaries(dir, explicit string) (
 			Source:     "manifest",
 		}
 	}
-	return boundaries, opaques, opaqueFields, fmt.Sprintf("%x", sha256.Sum256(raw)), nil
+	return boundaries, opaques, opaqueFields, opaqueCtors, fmt.Sprintf("%x", sha256.Sum256(raw)), nil
 }
 
 type listModule struct {
@@ -588,7 +667,7 @@ func Load(dir, target string, opts Options) (*Program, error) {
 	_, arch, _ := strings.Cut(target, "/")
 	sizes := types.SizesFor("gc", arch)
 
-	explicit, opaques, opaqueFields, boundarySHA, err := loadBoundaries(dir, opts.BoundaryFile)
+	explicit, opaques, opaqueFields, opaqueCtors, boundarySHA, err := loadBoundaries(dir, opts.BoundaryFile)
 	if err != nil {
 		return nil, err
 	}
@@ -602,6 +681,7 @@ func Load(dir, target string, opts Options) (*Program, error) {
 	prog := &Program{
 		Target:             target,
 		Toolchain:          runtime.Version(),
+		PackagePath:        detectModuleImportPath(dir),
 		FileSet:            fs,
 		Sizes:              sizes,
 		InternalByPkg:      make(map[*types.Package]*Package),
@@ -609,12 +689,15 @@ func Load(dir, target string, opts Options) (*Program, error) {
 		OpaqueTypes:        opaques,
 		OpaqueFields:       opaqueFields,
 		ReadOnlyGlobals:    StdlibReadOnlyGlobals(),
-		OpaqueConstructors: StdlibOpaqueConstructors(),
+		OpaqueConstructors: opaqueCtors,
 		BoundaryFileSHA256: boundarySHA,
 	}
 
 	// Fast path: closed package with no imports.
 	if len(rootImports) == 0 {
+		if _, err := loadVerifiedDepCerts(nil, nil, opts, prog.ExplicitBoundaries, prog.OpaqueTypes, prog.OpaqueFields); err != nil {
+			return nil, err
+		}
 		info := newTypesInfo()
 		cfg := types.Config{GoVersion: "go1.26", Sizes: sizes}
 		pkg, err := cfg.Check(rootPkgName, fs, rootFiles, info)
@@ -777,6 +860,12 @@ func Load(dir, target string, opts Options) (*Program, error) {
 	sort.Slice(deps, func(i, j int) bool { return deps[i].ImportPath < deps[j].ImportPath })
 	prog.Dependencies = deps
 
+	verifiedDeps, err := loadVerifiedDepCerts(listed, extUsed, opts, prog.ExplicitBoundaries, prog.OpaqueTypes, prog.OpaqueFields)
+	if err != nil {
+		return nil, err
+	}
+	prog.VerifiedDeps = verifiedDeps
+
 	return prog, nil
 }
 
@@ -786,6 +875,7 @@ func newTypesInfo() *types.Info {
 		Defs:       make(map[*ast.Ident]types.Object),
 		Uses:       make(map[*ast.Ident]types.Object),
 		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		Instances:  make(map[*ast.Ident]types.Instance),
 	}
 }
 

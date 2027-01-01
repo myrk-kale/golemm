@@ -52,7 +52,7 @@ func keyTag(prog *loader.Program, t types.Type) string {
 	}
 	u := types.Unalias(t)
 	if n, ok := u.(*types.Named); ok {
-		return strconv.Itoa(100 + int(n.Obj().Pos()))
+		return strconv.Itoa(loader.MonoTag(n))
 	}
 	return strconv.Itoa(int(u.(*types.Basic).Kind()))
 }
@@ -74,7 +74,7 @@ func structDataShape(prog *loader.Program, x *types.Named) string {
 	for i := st.NumFields() - 2; i >= 0; i-- {
 		fields = "(.pair " + fieldDataShape(prog, st.Field(i).Type()) + " " + fields + ")"
 	}
-	return fmt.Sprintf("(.pair (.atom %d) %s)", 100+int(x.Obj().Pos()), fields)
+	return fmt.Sprintf("(.pair (.atom %d) %s)", loader.MonoTag(x), fields)
 }
 
 func dataShape(prog *loader.Program, t types.Type) string {
@@ -100,7 +100,7 @@ func dataShape(prog *loader.Program, t types.Type) string {
 			if b.Kind() == types.String {
 				return ".text"
 			}
-			return fmt.Sprintf("(.atom %d)", 100+int(x.Obj().Pos()))
+			return fmt.Sprintf("(.atom %d)", loader.MonoTag(x))
 		}
 		return structDataShape(prog, x)
 	default:
@@ -150,7 +150,7 @@ func shape(prog *loader.Program, t types.Type) (string, string) {
 	case *types.Array:
 		return fmt.Sprintf("(.array %d)", x.Len()), dataShape(prog, x.Elem())
 	case *types.Chan:
-		return ".channel", dataShape(prog, x.Elem())
+		return ".channel", fieldDataShape(prog, x.Elem())
 	case *types.Map:
 		return "(.dict " + keyTag(prog, x.Key()) + ")", dataShape(prog, x.Elem())
 	case *types.Basic:
@@ -169,7 +169,7 @@ func shape(prog *loader.Program, t types.Type) (string, string) {
 			case Private:
 				return ".cell", structDataShape(prog, x)
 			case Channel:
-				return ".channel", fmt.Sprintf("(.atom %d)", 100+int(x.Obj().Pos()))
+				return ".channel", fmt.Sprintf("(.atom %d)", loader.MonoTag(x))
 			default:
 				return ".local", structDataShape(prog, x)
 			}
@@ -178,9 +178,9 @@ func shape(prog *loader.Program, t types.Type) (string, string) {
 	return ".local", dataShape(prog, t)
 }
 
-func register(prog *loader.Program, v types.Object, thread token.Pos) string {
-	kind, elem := shape(prog, v.Type())
-	return fmt.Sprintf("⟨%d,%d,⟨%s,%s⟩⟩", thread, v.Pos(), kind, elem)
+func registerType(prog *loader.Program, pos token.Pos, t types.Type, thread token.Pos) string {
+	kind, elem := shape(prog, t)
+	return fmt.Sprintf("⟨%d,%d,⟨%s,%s⟩⟩", thread, pos, kind, elem)
 }
 
 func zeroRegister(v types.Object) string {
@@ -188,21 +188,78 @@ func zeroRegister(v types.Object) string {
 	return fmt.Sprintf("⟨0,%d,⟨.integer,(.atom 2)⟩⟩", uint64(v.Pos())+(1<<62))
 }
 
-func temporary(prog *loader.Program, v types.Object, pos token.Pos) string {
-	kind, elem := shape(prog, v.Type())
+func temporaryType(prog *loader.Program, t types.Type, pos token.Pos) string {
+	kind, elem := shape(prog, t)
 	// The fresh name occupies a disjoint range from declaration positions.
 	return fmt.Sprintf("⟨0,%d,⟨%s,%s⟩⟩", uint64(pos)+(1<<63), kind, elem)
 }
 
-func (c *checker) reg(v types.Object) string { return register(c.prog, v, 0) }
-func (c *checker) fresh(v types.Object)      { c.emit(".atom (.fresh " + c.reg(v) + ")") }
+func (c *checker) reg(v types.Object) string {
+	return registerType(c.prog, v.Pos(), c.objType(v), 0)
+}
+
+func (c *checker) temp(v types.Object, pos token.Pos) string {
+	return temporaryType(c.prog, c.objType(v), pos)
+}
+
+func (c *checker) isPrivateRef(v types.Object) bool {
+	return roleOf(c.prog, c.objType(v)) == Private
+}
+
+func (c *checker) fresh(v types.Object) {
+	c.emit(".atom (.fresh " + c.reg(v) + ")")
+	delete(c.moved, v)
+	if c.isPrivateRef(v) {
+		c.unique[v] = true
+	} else {
+		delete(c.unique, v)
+	}
+}
+
+func (c *checker) bindParam(v types.Object) {
+	c.fresh(v)
+	if c.isPrivateRef(v) {
+		c.emit(".atom (.alias " + c.reg(v) + " " + c.reg(v) + ")")
+		delete(c.unique, v)
+	}
+}
+
+func (c *checker) markNonUnique(v types.Object) {
+	c.emit(".atom (.alias " + c.reg(v) + " " + c.reg(v) + ")")
+	delete(c.unique, v)
+}
+
+func (c *checker) aliasTemp(v types.Object, pos token.Pos) {
+	c.emit(".atom (.alias " + c.reg(v) + " " + c.temp(v, pos) + ")")
+	delete(c.unique, v)
+}
+
+func (c *checker) aliasTo(src, dst types.Object) {
+	c.emit(".atom (.alias " + c.reg(src) + " " + c.reg(dst) + ")")
+	delete(c.unique, src)
+	delete(c.unique, dst)
+	delete(c.moved, dst)
+}
+
+func (c *checker) borrow(v types.Object) {
+	c.emit(".atom (.borrow " + c.reg(v) + ")")
+}
+
+func (c *checker) recvMove(ch, dst types.Object) {
+	c.emit(".atom (.recvMove " + c.reg(ch) + " " + c.reg(dst) + ")")
+	delete(c.moved, dst)
+	c.unique[dst] = true
+}
+
 func (c *checker) guardZero(v types.Object) {
 	zr := zeroRegister(v)
 	c.emit(".atom (.fresh " + zr + ")")
 	c.emit(".atom (.guard " + zr + " " + c.reg(v) + ")")
 }
+
 func (c *checker) transfer(v types.Object, pos token.Pos) {
-	c.emit(".atom (.alias " + c.reg(v) + " " + register(c.prog, v, pos) + ")")
+	c.emit(".atom (.alias " + c.reg(v) + " " + registerType(c.prog, v.Pos(), c.objType(v), pos) + ")")
+	delete(c.unique, v)
 }
 
 func (c *checker) touch(v types.Object, mode string, path []bool, write bool) {

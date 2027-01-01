@@ -1,0 +1,44 @@
+{
+  "opaque_types": [
+    {
+      "package": "github.com/spf13/cobra",
+      "type": "Command",
+      "pointer": true,
+      "mode": "confined"
+    }
+  ],
+  "opaque_constructors": [
+    {
+      "package": "github.com/spf13/cobra",
+      "type": "Command",
+      "required": ["Use"],
+      "fields": [
+        {"name": "Use", "mode": "data"},
+        {"name": "Short", "mode": "data"},
+        {"name": "RunE", "mode": "callback"}
+      ],
+      "return": "fresh_handle"
+    }
+  ],
+  "contracts": [
+    {
+      "package": "github.com/spf13/cobra",
+      "symbol": "Command.AddCommand",
+      "args": ["borrow", "borrow"],
+      "variadic": true,
+      "return": "none"
+    },
+    {
+      "package": "github.com/spf13/cobra",
+      "symbol": "Command.SetArgs",
+      "args": ["borrow", "borrow"],
+      "return": "none"
+    },
+    {
+      "package": "github.com/spf13/cobra",
+      "symbol": "Command.Execute",
+      "args": ["borrow"],
+      "returns": ["error"]
+    }
+  ]
+}

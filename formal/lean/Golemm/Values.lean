@@ -14,7 +14,7 @@ theorem fieldStore {D : Functions} {S : Region} {main a : Code} {r : Flow}
     (rhs : Fits value req.target) (update : Replace value old req.path new) :
     Fits new (h (before.reg req.base).id).ty.elem ∧ ∀ o, ¬ Contains o new := by
   have safe := (soundness B T E).1
-  have accessOK : AccessOK h before req := (safe.accessSafe _ seen).1
+  have accessOK : AccessOK h before req := safe.accessSafe _ seen req rfl
   have sel : ∀ {d p t}, Field d p t → selectField d p = some t := by
     intro d p t deriv
     induction deriv with

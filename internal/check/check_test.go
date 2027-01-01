@@ -37,9 +37,9 @@ func TestReject(t *testing.T) {
 		{"extGoSpawn", "S20", `import "fmt";func main(){go fmt.Println("hi")}`},
 		{"useFallibleBeforeCheck", "S20", `import "os";func main(){f, err := os.Open("x"); defer f.Close(); if err != nil { return }}`},
 		{"unguardedErrMsg", "S09", `import "errors";func main(){err := errors.New("boom"); s := err.Error(); _ = s}`},
-		{"opaqueFieldAccess", "S20", `import "net/http";func f(r *http.Request){x := r.ProtoMajor; if x > 0 {}};func main(){}`},
+		{"opaqueFieldAccess", "S20", `import "net/http";func f(r *http.Request){x := r.TransferEncoding; _ = x};func main(){}`},
 		{"opaqueDeref", "S05", `import "os";func f(a *os.File){x := *a; _ = x};func main(){}`},
-		{"closureCallback", "S20", `import "net/http";func main(){mux := http.NewServeMux(); mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request){})}`},
+		{"closurePrivateCapture", "S14", `import "net/http";func main(){p:=new(int);mux := http.NewServeMux(); mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request){*p = 1})}`},
 		{"boundMethodCallback", "S14", `import "net/http";type S struct{p *int};func (s S) h(w http.ResponseWriter, r *http.Request){};func main(){mux := http.NewServeMux(); s := S{p: new(int)}; mux.HandleFunc("/", s.h)}`},
 		{"global", "S02", `var x int;func main(){x++}`},
 		{"init", "S07", `func init(){};func main(){}`},
@@ -61,12 +61,12 @@ func TestReject(t *testing.T) {
 		{"unsafeInteger", "S05", `func f(p uintptr){};func main(){}`},
 		{"nil", "S05", `func main(){var p *int; *p=1}`},
 		{"nilRebind", "S09", `func main(){p:=new(int);p=nil;*p=2}`},
-		{"privateMessage", "S05", `func f(c chan []int){};func main(){}`},
+		{"chanOfChan", "S05", `func f(c chan (chan int)){};func main(){}`},
 		{"oversize", "S05", `func main(){s:=make([]int,2147483648);s[0]=2}`},
 		{"badMakeCap", "S03", `func main(){s:=make([]int,4,2);_ = s}`},
 		{"badDynamicMake", "S12", `func f(n int){s:=make([]int,n);_ = s};func main(){}`},
 		{"empty", "S05", `type A struct{};func main(){}`},
-		{"generic", "S07", `func f[T any](x T){};func main(){}`},
+		{"genericInvalidTypeArg", "S05", `type Box[T any] struct{V T}; func f[T any](b Box[T]){}; func main(){var a [2][]int; f(Box[[2][]int]{V: a})}`},
 		{"receiverMismatch", "S12", `type A struct{x int};func (a A) g(){};func main(){p:=new(A);p.g()}`},
 		{"shiftSignedVar", "S09", `func f(n int)int{return 1<<n};func main(){}`},
 		{"division", "S09", `func f(x int)int{return 4/x};func main(){}`},
@@ -232,6 +232,203 @@ func TestLibraryPackageAndFiles(t *testing.T) {
 	}
 	if len(ev.Functions) != 1 {
 		t.Fatalf("expected 1 function in library package, got %d", len(ev.Functions))
+	}
+}
+
+func TestV05FeaturesAcceptAndReject(t *testing.T) {
+	accepted := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "linearChanMoveAndRecv",
+			src: `func consumer(ch <-chan []byte) {
+				total := 0
+				for buf := range ch {
+					total += len(buf)
+				}
+				if total > 0 {
+				}
+			}
+			func main() {
+				ch := make(chan []byte, 2)
+				go consumer(ch)
+				b := make([]byte, 4)
+				b = append(b, 1, 2)
+				ch <- b
+				close(ch)
+			}`,
+		},
+		{
+			name: "linearChanSelectMove",
+			src: `func main() {
+				in := make(chan []byte, 1)
+				out := make(chan []byte, 1)
+				buf := make([]byte, 2)
+				select {
+				case in <- buf:
+				default:
+				}
+				select {
+				case got := <-in:
+					out <- got
+				default:
+				}
+			}`,
+		},
+		{
+			name: "pureAndSharedClosures",
+			src: `import (
+				"net/http"
+				"sync/atomic"
+			)
+			func main() {
+				tag := "ok"
+				hits := new(atomic.Int64)
+				mux := http.NewServeMux()
+				mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+					hits.Add(1)
+					w.WriteHeader(http.StatusOK)
+					payload := []byte(tag)
+					_, err := w.Write(payload)
+					if err != nil {
+						return
+					}
+				})
+			}`,
+		},
+		{
+			name: "monomorphizedGenericsAndStdlib",
+			src: `import (
+				"maps"
+				"slices"
+			)
+			type Box[T any] struct {
+				Value T
+			}
+			func (b Box[T]) Get() T {
+				return b.Value
+			}
+			func MapSlice[In any, Out any](xs []In, zero Out) []Out {
+				out := make([]Out, 0)
+				for i := 0; i < len(xs); i++ {
+					out = append(out, zero)
+				}
+				return out
+			}
+			func main() {
+				b := Box[int]{Value: 42}
+				n := b.Get()
+				xs := []int{3, 1, 2}
+				ys := slices.Clone(xs)
+				slices.Sort(ys)
+				zs := MapSlice[int, string](ys, "a")
+				m := map[string]int{"x": n}
+				m2 := maps.Clone(m)
+				if len(zs) > 0 && len(m2) > 0 {
+				}
+			}`,
+		},
+	}
+	for _, tc := range accepted {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			if _, err := analyze(t, tc.src); err != nil {
+				t.Fatalf("expected accept, got %v", err)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name string
+		rule string
+		src  string
+	}{
+		{
+			name: "useAfterMove",
+			rule: "S21",
+			src: `func main() {
+				ch := make(chan []byte, 1)
+				b := make([]byte, 4)
+				ch <- b
+				if len(b) > 0 {
+				}
+			}`,
+		},
+		{
+			name: "moveAfterAlias",
+			rule: "S21",
+			src: `func main() {
+				ch := make(chan []byte, 1)
+				b := make([]byte, 4)
+				alias := b
+				ch <- b
+				if len(alias) > 0 {
+				}
+			}`,
+		},
+		{
+			name: "moveBorrowedParam",
+			rule: "S21",
+			src: `func send(ch chan<- []byte, b []byte) {
+				ch <- b
+			}
+			func main() {
+				ch := make(chan []byte, 1)
+				b := make([]byte, 2)
+				send(ch, b)
+			}`,
+		},
+		{
+			name: "moveOuterHandleInLoop",
+			rule: "S21",
+			src: `func main() {
+				ch := make(chan []byte, 2)
+				b := make([]byte, 2)
+				for i := 0; i < 2; i++ {
+					ch <- b
+				}
+			}`,
+		},
+		{
+			name: "closureMutatedCapture",
+			rule: "S14",
+			src: `import "net/http"
+			func main() {
+				tag := "a"
+				mux := http.NewServeMux()
+				mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					payload := []byte(tag)
+					_, err := w.Write(payload)
+					if err != nil {
+						return
+					}
+				})
+				tag = "b"
+			}`,
+		},
+		{
+			name: "closureWriteCapture",
+			rule: "S14",
+			src: `import "net/http"
+			func main() {
+				count := 0
+				mux := http.NewServeMux()
+				mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+					count++
+					w.WriteHeader(http.StatusOK)
+				})
+			}`,
+		},
+	}
+	for _, tc := range rejected {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			out, err := analyze(t, tc.src)
+			var d Diagnostic
+			if !errors.As(err, &d) || d.Rule != tc.rule || len(out.Functions) != 0 {
+				t.Fatalf("want %s, got %v", tc.rule, err)
+			}
+		})
 	}
 }
 

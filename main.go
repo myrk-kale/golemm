@@ -23,8 +23,8 @@ import (
 
 const usage = `golemm — static verification for a safe subset of Go with trust boundaries
 
-  golemm check  [-target os/arch] [-boundaries file.json] [-no-cache] [-j N] [-o report.json] DIRECTORY|./...
-  golemm verify [-target os/arch] [-boundaries file.json] [-j N] -cert report.json DIRECTORY
+  golemm check  [-target os/arch] [-boundaries file.json] [-dep-cert cert.json]... [-no-cache] [-j N] [-o report.json] DIRECTORY|./...
+  golemm verify [-target os/arch] [-boundaries file.json] [-dep-cert cert.json]... [-j N] -cert report.json DIRECTORY
   golemm boundaries init [-target os/arch] [-o golemm.boundaries.json] DIRECTORY
   golemm cache warm
   golemm version
@@ -33,8 +33,17 @@ check writes a certificate to stdout by default (or a JSON array for ./...).
 verify regenerates the certificate and independent front-end AST from source
 before fresh, uncached Lean replay. If golemm.boundaries.json exists in
 DIRECTORY, it is loaded automatically unless -boundaries is provided.
+Imported packages containing golemm.cert.json are validated automatically.
 Exit status: 0 accepted, 1 outside subset, 2 usage or inconclusive.
 `
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
 
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -71,6 +80,8 @@ func run(args []string, out, diag io.Writer) (status int) {
 	flags.Usage = func() { fmt.Fprint(diag, usage) }
 	target := flags.String("target", runtime.GOOS+"/"+runtime.GOARCH, "target os/arch")
 	boundaries := flags.String("boundaries", "", "explicit trust-boundary contracts JSON file")
+	var depCerts stringSliceFlag
+	flags.Var(&depCerts, "dep-cert", "verified dependency certificate JSON file (repeatable)")
 	workers := flags.Int("j", 0, "parallel Lean verification workers (0 = auto)")
 	var dest string
 	var noCache bool
@@ -95,7 +106,7 @@ func run(args []string, out, diag io.Writer) (status int) {
 		Workers:  *workers,
 	}
 	if verify {
-		return runSingle(flags.Arg(0), *target, *boundaries, dest, true, replayOpts, out, diag)
+		return runSingle(flags.Arg(0), *target, *boundaries, depCerts, dest, true, replayOpts, out, diag)
 	}
 	dirs, err := loader.ExpandTargets(flags.Arg(0))
 	if err != nil {
@@ -103,13 +114,13 @@ func run(args []string, out, diag io.Writer) (status int) {
 		return 2
 	}
 	if len(dirs) == 1 {
-		return runSingle(dirs[0], *target, *boundaries, dest, false, replayOpts, out, diag)
+		return runSingle(dirs[0], *target, *boundaries, depCerts, dest, false, replayOpts, out, diag)
 	}
 	if dest != "" {
 		fmt.Fprintln(diag, "S19: inconclusive: use a single directory with -o")
 		return 2
 	}
-	return runMulti(dirs, *target, *boundaries, replayOpts, out, diag)
+	return runMulti(dirs, *target, *boundaries, depCerts, replayOpts, out, diag)
 }
 
 func runBoundaries(args []string, out, diag io.Writer) int {
@@ -177,8 +188,8 @@ func runCache(args []string, diag io.Writer) int {
 	return 0
 }
 
-func runSingle(dir, target, boundaries, dest string, verify bool, opts lean.ReplayOptions, out, diag io.Writer) int {
-	if _, err := analyze(dir, target, boundaries, dest, verify, opts, out, diag); err != nil {
+func runSingle(dir, target, boundaries string, depCerts []string, dest string, verify bool, opts lean.ReplayOptions, out, diag io.Writer) int {
+	if _, err := analyze(dir, target, boundaries, depCerts, dest, verify, opts, out, diag); err != nil {
 		var violation check.Diagnostic
 		if errors.As(err, &violation) {
 			fmt.Fprintln(diag, err)
@@ -190,11 +201,11 @@ func runSingle(dir, target, boundaries, dest string, verify bool, opts lean.Repl
 	return 0
 }
 
-func runMulti(dirs []string, target, boundaries string, opts lean.ReplayOptions, out, diag io.Writer) int {
+func runMulti(dirs []string, target, boundaries string, depCerts []string, opts lean.ReplayOptions, out, diag io.Writer) int {
 	var certs [][]byte
 	worst := 0
 	for _, dir := range dirs {
-		data, err := analyze(dir, target, boundaries, "", false, opts, io.Discard, diag)
+		data, err := analyze(dir, target, boundaries, depCerts, "", false, opts, io.Discard, diag)
 		if err != nil {
 			var violation check.Diagnostic
 			if errors.As(err, &violation) {
@@ -247,8 +258,14 @@ func encode(e check.Evidence, frontendSHA string) ([]byte, error) {
 	return append(data, '\n'), err
 }
 
-func snapshot(dir, target, boundaries string) (check.Evidence, frontend.Artifact, error) {
-	prog, err := loader.Load(dir, target, loader.Options{BoundaryFile: boundaries})
+func snapshot(dir, target, boundaries string, depCerts []string) (check.Evidence, frontend.Artifact, error) {
+	prog, err := loader.Load(dir, target, loader.Options{
+		BoundaryFile:         boundaries,
+		DepCerts:             depCerts,
+		ExpectedProfile:      check.Profile,
+		ExpectedLeanVersion:  lean.Version,
+		ExpectedTheorySHA256: lean.TheoryID(),
+	})
 	if err != nil {
 		return check.Evidence{}, frontend.Artifact{}, err
 	}
@@ -263,8 +280,8 @@ func snapshot(dir, target, boundaries string) (check.Evidence, frontend.Artifact
 	return e, fe, nil
 }
 
-func analyze(dir, target, boundaries, dest string, verify bool, opts lean.ReplayOptions, out, diag io.Writer) ([]byte, error) {
-	e, fe, err := snapshot(dir, target, boundaries)
+func analyze(dir, target, boundaries string, depCerts []string, dest string, verify bool, opts lean.ReplayOptions, out, diag io.Writer) ([]byte, error) {
+	e, fe, err := snapshot(dir, target, boundaries, depCerts)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +316,7 @@ func analyze(dir, target, boundaries, dest string, verify bool, opts lean.Replay
 		return nil, err
 	}
 	// Never publish a positive answer for files changed during proof checking.
-	again, feAgain, err := snapshot(dir, target, boundaries)
+	again, feAgain, err := snapshot(dir, target, boundaries, depCerts)
 	if err != nil {
 		return nil, fmt.Errorf("source changed during analysis: %v", err)
 	}
