@@ -35,7 +35,7 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	regErr := "⟨2,2,⟨.integer,(.atom 99)⟩⟩"
 	regA := "⟨3,2,⟨.integer,(.atom 2)⟩⟩"
 	regD := "⟨4,2,⟨.integer,(.atom 2)⟩⟩"
-	validPlan := "(.atom (.fresh " + regP + "))"
+	validPlan := "(.seq (.atom (.fresh " + regP + ")) (.atom (.alias " + regP + " " + regP + ")))"
 	validFuncAST := "⟨⟨1,[1],false⟩,[" + regP + "],.nil⟩"
 	validAST := "⟨[" + validFuncAST + "],[]⟩"
 
@@ -85,7 +85,7 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	// even if a corrupted boundary declares allowSpawn = true.
 	goExtAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.goExtCall 77 (.cons (.varRead " + regP + ") 20 .nil)) .nil)⟩],[⟨77,[.borrow],false,[],true⟩]⟩"
 	eGoExt := check.Evidence{
-		Functions: []check.Function{{Name: "f", Signature: sig, Plan: "(.seq (.atom (.fresh " + regP + ")) (.atom (.alias " + regP + " ⟨20,2,⟨.cell,(.atom 2)⟩⟩)))"}},
+		Functions: []check.Function{{Name: "f", Signature: sig, Plan: "(.seq (.atom (.fresh " + regP + ")) (.seq (.atom (.alias " + regP + " " + regP + ")) (.atom (.borrow " + regP + "))))"}},
 		ExternalCalls: []check.ExternalCall{{
 			BoundaryID: 77,
 			Arguments:  []check.Role{check.Private},
@@ -157,7 +157,7 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	// Adversarial mutation 9: ArgMode.read private handle crossing `go` boundary.
 	goReadAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.goExtCall 78 (.cons (.varRead " + regP + ") 20 .nil)) .nil)⟩],[⟨78,[.read],false,[],true⟩]⟩"
 	eGoRead := check.Evidence{
-		Functions: []check.Function{{Name: "f", Signature: sig, Plan: "(.seq (.atom (.fresh " + regP + ")) (.atom (.alias " + regP + " ⟨20,2,⟨.cell,(.atom 2)⟩⟩)))"}},
+		Functions: []check.Function{{Name: "f", Signature: sig, Plan: "(.seq (.atom (.fresh " + regP + ")) (.seq (.atom (.alias " + regP + " " + regP + ")) (.atom (.borrow " + regP + "))))"}},
 		ExternalCalls: []check.ExternalCall{{
 			BoundaryID: 78,
 			Arguments:  []check.Role{check.Private},
@@ -187,7 +187,7 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 		Functions: []check.Function{{
 			Name:      "f",
 			Signature: sig,
-			Plan:      "(.seq (.atom (.fresh " + regP + ")) (.atom (.alias " + regP + " ⟨10,2,⟨.cell,(.atom 2)⟩⟩)))",
+			Plan:      "(.seq (.atom (.fresh " + regP + ")) (.seq (.atom (.alias " + regP + " " + regP + ")) (.atom (.borrow " + regP + "))))",
 		}},
 		ExternalCalls: []check.ExternalCall{{
 			BoundaryID: 90,
@@ -220,5 +220,68 @@ func TestKernelRejectsBadPlansAndFrontendMismatches(t *testing.T) {
 	}
 	if Replay(ctx, eBadFallibleExpr, frontend.Artifact{LeanSProg: fallibleExprAST}) == nil {
 		t.Fatal("kernel accepted fallible external call nested in expression")
+	}
+
+	// Adversarial mutation 13: use-after-move on linear channel transfer (ch <- buf; len(buf)).
+	regBuf := "⟨5,2,⟨.buffer,(.atom 2)⟩⟩"
+	regCh := "⟨6,2,⟨.channel,(.atom 2)⟩⟩"
+	uamAST := "⟨[⟨⟨1,[],false⟩,[],(.cons (.varInit " + regCh + " (.allocMake .zeroLit)) (.cons (.varInit " + regBuf + " (.allocMake .zeroLit)) (.cons (.sendMove " + regCh + " " + regBuf + ") (.cons (.varInit " + regA + " (.pure (.lenOf " + regBuf + "))) .nil))))⟩],[]⟩"
+	eBadUAM := check.Evidence{
+		Functions: []check.Function{{
+			Name:      "f",
+			Signature: check.Signature{ID: 1},
+			Plan:      "(.seq (.atom (.fresh " + regCh + ")) (.seq (.atom (.fresh " + regBuf + ")) (.seq (.atom (.move " + regCh + " " + regBuf + ")) (.seq (.atom (.access " + regBuf + " .length [] false)) (.atom (.fresh " + regA + "))))))",
+		}},
+	}
+	if Replay(ctx, eBadUAM, frontend.Artifact{LeanSProg: uamAST}) == nil {
+		t.Fatal("kernel accepted use-after-move after linear channel send")
+	}
+
+	// Adversarial mutation 14: moving a borrowed parameter across a linear channel.
+	moveParamAST := "⟨[⟨⟨1,[2,1],false⟩,[" + regCh + "," + regBuf + "],(.cons (.sendMove " + regCh + " " + regBuf + ") .nil)⟩],[]⟩"
+	eBadMoveParam := check.Evidence{
+		Functions: []check.Function{{
+			Name:      "f",
+			Signature: check.Signature{ID: 1, Parameters: []check.Role{check.Channel, check.Private}},
+			Plan:      "(.seq (.atom (.fresh " + regCh + ")) (.seq (.atom (.fresh " + regBuf + ")) (.seq (.atom (.alias " + regBuf + " " + regBuf + ")) (.atom (.move " + regCh + " " + regBuf + ")))))",
+		}},
+	}
+	if Replay(ctx, eBadMoveParam, frontend.Artifact{LeanSProg: moveParamAST}) == nil {
+		t.Fatal("kernel accepted moving a borrowed parameter")
+	}
+
+	// Adversarial mutation 15: transferOut (.move external arg) on a borrowed parameter.
+	moveExtAST := "⟨[⟨⟨1,[1],false⟩,[" + regBuf + "],(.cons (.extCallStmt 91 (.cons (.varRead " + regBuf + ") 10 .nil)) .nil)⟩],[⟨91,[.move],false,[],false⟩]⟩"
+	eBadMoveExt := check.Evidence{
+		Functions: []check.Function{{
+			Name:      "f",
+			Signature: check.Signature{ID: 1, Parameters: []check.Role{check.Private}},
+			Plan:      "(.seq (.atom (.fresh " + regBuf + ")) (.seq (.atom (.alias " + regBuf + " " + regBuf + ")) (.atom (.transferOut " + regBuf + "))))",
+		}},
+		ExternalCalls: []check.ExternalCall{{
+			BoundaryID: 91,
+			Arguments:  []check.Role{check.Private},
+		}},
+	}
+	if Replay(ctx, eBadMoveExt, frontend.Artifact{LeanSProg: moveExtAST}) == nil {
+		t.Fatal("kernel accepted external move transfer on borrowed parameter")
+	}
+
+	// Adversarial mutation 16: closure callback capturing a Role-1 (private) register.
+	badClosureAST := "⟨[⟨⟨1,[1],false⟩,[" + regP + "],(.cons (.extCallStmt 90 (.cons (.closureCallback [" + regP + "] ⟨1,[1],false⟩) 10 .nil)) .nil)⟩],[⟨90,[.callback],false,[],false⟩]⟩"
+	eBadClosure := check.Evidence{
+		Functions: []check.Function{{
+			Name:      "f",
+			Signature: sig,
+			Plan:      "(.seq (.atom (.fresh " + regP + ")) (.atom (.alias " + regP + " " + regP + ")))",
+		}},
+		ExternalCalls: []check.ExternalCall{{
+			BoundaryID: 90,
+			Arguments:  []check.Role{check.Callback},
+			Callbacks:  []check.Signature{sig},
+		}},
+	}
+	if Replay(ctx, eBadClosure, frontend.Artifact{LeanSProg: badClosureAST}) == nil {
+		t.Fatal("kernel accepted closure capturing a private handle")
 	}
 }

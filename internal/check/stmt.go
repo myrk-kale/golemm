@@ -118,6 +118,11 @@ func (c *checker) noWriteTo(target types.Object, s ast.Stmt) bool {
 				ok = false
 				return false
 			}
+		case *ast.SendStmt:
+			if id, isID := un(x.Value).(*ast.Ident); isID && c.info.ObjectOf(id) == target {
+				ok = false
+				return false
+			}
 		}
 		return true
 	})
@@ -163,7 +168,7 @@ func (c *checker) recognizeErrCmp(e ast.Expr, op token.Token) (types.Object, boo
 			return nil, false
 		}
 		v, ok := c.info.Uses[id].(*types.Var)
-		if !ok || v.IsField() || !isErrorType(v.Type()) {
+		if !ok || v.IsField() || !isErrorType(c.objType(v)) {
 			return nil, false
 		}
 		nilID, ok := un(b).(*ast.Ident)
@@ -199,7 +204,7 @@ func isCompoundToken(tok token.Token) bool {
 func (c *checker) checkCompoundOp(tok token.Token, lhs, rhs ast.Expr) {
 	switch tok {
 	case token.QUO_ASSIGN:
-		if !isFloatType(c.info.TypeOf(lhs)) {
+		if !isFloatType(c.typeOf(lhs)) {
 			v := c.info.Types[rhs].Value
 			if v == nil || v.Kind() != constant.Int || constant.Sign(v) == 0 {
 				c.reject(rhs, "S09", "integer divisor must be a nonzero integer constant")
@@ -211,7 +216,7 @@ func (c *checker) checkCompoundOp(tok token.Token, lhs, rhs ast.Expr) {
 			c.reject(rhs, "S09", "divisor must be a nonzero integer constant")
 		}
 	case token.SHL_ASSIGN, token.SHR_ASSIGN:
-		if !isUnsignedType(c.info.TypeOf(rhs)) {
+		if !isUnsignedType(c.typeOf(rhs)) {
 			v := c.info.Types[rhs].Value
 			if v == nil || v.Kind() != constant.Int || constant.Sign(v) < 0 {
 				c.reject(rhs, "S09", "shift count must be unsigned or a non-negative integer constant")
@@ -243,7 +248,7 @@ func (c *checker) statement(s ast.Stmt) {
 		} else {
 			if v.Type != nil {
 				c.typeExpr(v.Type, anyType)
-			} else if !c.isVerifiedType(obj.Type()) {
+			} else if !c.isVerifiedType(c.objType(obj)) {
 				c.reject(v, "S05", "inferred local variable type is outside the subset")
 			}
 			c.rhs(v.Values[0], obj)
@@ -257,11 +262,12 @@ func (c *checker) statement(s ast.Stmt) {
 			c.checkCompoundOp(n.Tok, n.Lhs[0], n.Rhs[0])
 			if id, ok := un(n.Lhs[0]).(*ast.Ident); ok {
 				v := c.variable(id)
-				if c.handle(v.Type()) {
+				vt := c.objType(v)
+				if c.handle(vt) {
 					c.reject(id, "S13", "compound assignment requires non-handle data")
 				}
 				c.expr(n.Rhs[0])
-				if !isSequence(v.Type()) {
+				if !isSequence(vt) {
 					c.touch(v, ".direct", nil, false)
 				}
 				c.fresh(v)
@@ -290,10 +296,12 @@ func (c *checker) statement(s ast.Stmt) {
 				c.name(id)
 			}
 			obj := c.variable(id)
-			if !c.isVerifiedType(obj.Type()) {
+			objT := c.objType(obj)
+			if !c.isVerifiedType(objT) {
 				c.reject(id, "S05", "variable type is outside the verified grammar")
 			}
-			if ot, key, ok := c.prog.MatchOpaqueType(obj.Type()); ok {
+			if ot, key, ok := c.prog.MatchOpaqueType(objT); ok {
+				c.validateOpaqueTypeArgs(id, objT)
 				c.usedOpaques[key] = ot
 			}
 			c.rhs(n.Rhs[0], obj)
@@ -306,8 +314,8 @@ func (c *checker) statement(s ast.Stmt) {
 				c.visited[un(n.Lhs[0])] = true
 				c.requireReady(base, n.Lhs[0])
 				c.exprExpect(n.Rhs[0], fieldType)
-				c.emitArgTransfer(n.Rhs[0], false)
-				c.emit(".atom (.alias " + c.reg(base) + " " + temporary(c.prog, base, n.Lhs[0].Pos()) + ")")
+				c.emitArgTransfer(n.Rhs[0], false, true)
+				c.aliasTemp(base, n.Lhs[0].Pos())
 				return
 			}
 			c.expr(n.Rhs[0])
@@ -316,7 +324,8 @@ func (c *checker) statement(s ast.Stmt) {
 	case *ast.IncDecStmt:
 		if id, ok := un(n.X).(*ast.Ident); ok {
 			v := c.variable(id)
-			if c.handle(v.Type()) || isSequence(v.Type()) {
+			vt := c.objType(v)
+			if c.handle(vt) || isSequence(vt) {
 				c.reject(id, "S13", "only scalar numeric variables can be incremented")
 			}
 			c.fresh(c.kill(id))
@@ -331,18 +340,24 @@ func (c *checker) statement(s ast.Stmt) {
 		if c.stmtBuiltin(call) {
 			return
 		}
-		c.invoke(call, false, nil)
+		c.invoke(call, false, false, nil)
 	case *ast.GoStmt:
-		c.invoke(n.Call, true, nil)
+		c.invoke(n.Call, true, false, nil)
 	case *ast.DeferStmt:
 		if c.inLoop {
 			c.reject(n, "S13", "defer inside loops is forbidden")
 		}
-		c.invoke(n.Call, false, nil)
+		c.invoke(n.Call, false, false, nil)
 	case *ast.SendStmt:
 		channel := c.variable(n.Chan)
 		c.requireReady(channel, n.Chan)
-		if ct, ok := types.Unalias(channel.Type()).(*types.Chan); ok {
+		if ct, ok := types.Unalias(c.objType(channel)).(*types.Chan); ok {
+			if roleOf(c.prog, ct.Elem()) == Private {
+				src := c.variable(n.Value)
+				c.visited[un(n.Value)] = true
+				c.moveToChan(channel, src, n.Value)
+				return
+			}
 			c.exprExpect(n.Value, ct.Elem())
 		} else {
 			c.expr(n.Value)
@@ -355,7 +370,7 @@ func (c *checker) statement(s ast.Stmt) {
 				for i := range expected {
 					expected[i] = c.currentSig.Results().At(i).Type()
 				}
-				c.invokeWithExpected(call, false, nil, expected)
+				c.invokeWithExpected(call, false, false, nil, expected)
 				clear(c.facts)
 				clear(c.nonEmpty)
 				clear(c.nonNilErrs)
@@ -418,7 +433,7 @@ func (c *checker) stmtBuiltin(call *ast.CallExpr) bool {
 		}
 		m := c.variable(call.Args[0])
 		c.requireReady(m, call.Args[0])
-		mt, ok := types.Unalias(m.Type()).(*types.Map)
+		mt, ok := types.Unalias(c.objType(m)).(*types.Map)
 		if !ok {
 			c.reject(call.Args[0], "S12", "delete requires a map")
 		}
@@ -432,7 +447,7 @@ func (c *checker) stmtBuiltin(call *ast.CallExpr) bool {
 		}
 		ch := c.variable(call.Args[0])
 		c.requireReady(ch, call.Args[0])
-		if _, ok := types.Unalias(ch.Type()).(*types.Chan); !ok {
+		if _, ok := types.Unalias(c.objType(ch)).(*types.Chan); !ok {
 			c.reject(call.Args[0], "S12", "close requires a channel")
 		}
 		c.touch(ch, ".sync", nil, true)
@@ -444,9 +459,9 @@ func (c *checker) stmtBuiltin(call *ast.CallExpr) bool {
 		}
 		src := c.variable(call.Args[0])
 		c.requireReady(src, call.Args[0])
-		switch types.Unalias(src.Type()).(type) {
+		switch types.Unalias(c.objType(src)).(type) {
 		case *types.Slice, *types.Map:
-			c.emit(".atom (.alias " + c.reg(src) + " " + temporary(c.prog, src, call.Args[0].Pos()) + ")")
+			c.borrow(src)
 		default:
 			c.reject(call.Args[0], "S12", "clear requires a slice or map")
 		}
@@ -458,11 +473,11 @@ func (c *checker) stmtBuiltin(call *ast.CallExpr) bool {
 		}
 		dstSlice := c.variable(call.Args[0])
 		c.requireReady(dstSlice, call.Args[0])
-		if _, ok := types.Unalias(dstSlice.Type()).(*types.Slice); !ok {
+		if _, ok := types.Unalias(c.objType(dstSlice)).(*types.Slice); !ok {
 			c.reject(call.Args[0], "S12", "copy destination must be a slice")
 		}
-		c.emitArgAlias(call.Args[1])
-		c.emit(".atom (.alias " + c.reg(dstSlice) + " " + temporary(c.prog, dstSlice, call.Args[0].Pos()) + ")")
+		c.emitArgBorrow(call.Args[1])
+		c.borrow(dstSlice)
 		return true
 	}
 	return false
@@ -488,10 +503,12 @@ func (c *checker) multiAssign(n *ast.AssignStmt) {
 			}
 		}
 		obj := c.variable(id)
-		if !c.isVerifiedType(obj.Type()) {
+		objT := c.objType(obj)
+		if !c.isVerifiedType(objT) {
 			c.reject(id, "S05", "variable type is outside the verified grammar")
 		}
-		if ot, key, ok := c.prog.MatchOpaqueType(obj.Type()); ok {
+		if ot, key, ok := c.prog.MatchOpaqueType(objT); ok {
+			c.validateOpaqueTypeArgs(id, objT)
 			c.usedOpaques[key] = ot
 		}
 		dsts[i] = obj
@@ -505,7 +522,8 @@ func (c *checker) multiAssign(n *ast.AssignStmt) {
 			c.reject(n, "S13", "comma-ok map lookup expects two targets")
 		}
 		m := c.variable(r.X)
-		mt, ok := types.Unalias(m.Type()).(*types.Map)
+		c.requireReady(m, r.X)
+		mt, ok := types.Unalias(c.objType(m)).(*types.Map)
 		if !ok {
 			c.reject(r.X, "S10", "comma-ok index requires a map")
 		}
@@ -513,7 +531,7 @@ func (c *checker) multiAssign(n *ast.AssignStmt) {
 		c.touch(m, "(.lookup "+keyTag(c.prog, mt.Key())+")", nil, false)
 		for i, dst := range dsts {
 			if dst != nil {
-				if c.handle(dst.Type()) {
+				if c.handle(c.objType(dst)) {
 					c.reject(n.Lhs[i], "S13", "map lookup returns data values only")
 				}
 				c.fresh(dst)
@@ -525,10 +543,34 @@ func (c *checker) multiAssign(n *ast.AssignStmt) {
 			c.reject(n, "S13", "comma-ok receive expects <-ch with two targets")
 		}
 		ch := c.variable(r.X)
+		c.requireReady(ch, r.X)
+		ct, ok := types.Unalias(c.objType(ch)).(*types.Chan)
+		if !ok {
+			c.reject(r.X, "S13", "receive requires a channel")
+		}
+		if roleOf(c.prog, ct.Elem()) == Private {
+			if dsts[0] != nil {
+				if !c.isPrivateRef(dsts[0]) {
+					c.reject(n.Lhs[0], "S13", "channel move receive target must be a private handle")
+				}
+				c.recvMove(ch, dsts[0])
+				c.killObj(dsts[0], n.Lhs[0])
+			} else {
+				c.touch(ch, ".sync", nil, false)
+			}
+			if dsts[1] != nil {
+				if c.handle(c.objType(dsts[1])) {
+					c.reject(n.Lhs[1], "S13", "comma-ok flag must be pure data")
+				}
+				c.fresh(dsts[1])
+				c.killObj(dsts[1], n.Lhs[1])
+			}
+			return
+		}
 		c.touch(ch, ".sync", nil, false)
 		for i, dst := range dsts {
 			if dst != nil {
-				if c.handle(dst.Type()) {
+				if c.handle(c.objType(dst)) {
 					c.reject(n.Lhs[i], "S13", "channel receive returns data values only")
 				}
 				c.fresh(dst)
@@ -536,7 +578,7 @@ func (c *checker) multiAssign(n *ast.AssignStmt) {
 			}
 		}
 	case *ast.CallExpr:
-		contract, isExt := c.invoke(r, false, dsts)
+		contract, isExt, aliased := c.invoke(r, false, true, dsts)
 		hIdx, eIdx, hasFallible := -1, -1, false
 		if isExt {
 			hIdx, eIdx, hasFallible = contract.FalliblePair()
@@ -549,6 +591,9 @@ func (c *checker) multiAssign(n *ast.AssignStmt) {
 				continue
 			}
 			c.fresh(dst)
+			if !isExt && aliased && c.isPrivateRef(dst) {
+				c.markNonUnique(dst)
+			}
 		}
 		for i, dst := range dsts {
 			if dst != nil {
@@ -572,6 +617,8 @@ func (c *checker) ifStmt(n *ast.IfStmt) {
 	savedNonEmpty := maps.Clone(c.nonEmpty)
 	savedNonNil := maps.Clone(c.nonNilErrs)
 	savedNonZero := maps.Clone(c.nonZero)
+	savedUnique := maps.Clone(c.unique)
+	savedMoved := maps.Clone(c.moved)
 	savedPending := clonePending(c.pending)
 
 	errNonNil, isNonNil := c.recognizeErrCmp(n.Cond, token.NEQ)
@@ -598,11 +645,15 @@ func (c *checker) ifStmt(n *ast.IfStmt) {
 		}
 		c.stmts(n.Body)
 	})
+	thenUnique := c.unique
+	thenMoved := c.moved
 
 	c.facts = maps.Clone(savedFacts)
 	c.nonEmpty = maps.Clone(savedNonEmpty)
 	c.nonNilErrs = maps.Clone(savedNonNil)
 	c.nonZero = maps.Clone(savedNonZero)
+	c.unique = maps.Clone(savedUnique)
+	c.moved = maps.Clone(savedMoved)
 	c.pending = clonePending(savedPending)
 	no := ".done"
 	if n.Else != nil {
@@ -630,9 +681,27 @@ func (c *checker) ifStmt(n *ast.IfStmt) {
 			}
 		})
 	}
+	elseUnique := c.unique
+	elseMoved := c.moved
 
 	clear(c.facts)
 	clear(c.nonEmpty)
+	c.unique = make(map[types.Object]bool)
+	for obj := range savedUnique {
+		if thenUnique[obj] && elseUnique[obj] {
+			c.unique[obj] = true
+		}
+	}
+	c.moved = make(map[types.Object]bool)
+	for obj := range savedMoved {
+		c.moved[obj] = true
+	}
+	for obj := range thenMoved {
+		c.moved[obj] = true
+	}
+	for obj := range elseMoved {
+		c.moved[obj] = true
+	}
 	c.emit(".choice " + yes + " " + no)
 
 	basePending := c.keepUnmodified(savedPending, n.Body, n.Else)
@@ -676,6 +745,8 @@ func (c *checker) switchStmt(n *ast.SwitchStmt) {
 	savedNonEmpty := maps.Clone(c.nonEmpty)
 	savedNonNil := maps.Clone(c.nonNilErrs)
 	savedNonZero := maps.Clone(c.nonZero)
+	savedUnique := maps.Clone(c.unique)
+	savedMoved := maps.Clone(c.moved)
 	savedPending := clonePending(c.pending)
 
 	c.visited[n.Body] = true
@@ -694,11 +765,15 @@ func (c *checker) switchStmt(n *ast.SwitchStmt) {
 		clauses[i] = cc
 	}
 	branches := make([]string, len(clauses))
+	mergedUnique := maps.Clone(savedUnique)
+	mergedMoved := maps.Clone(savedMoved)
 	for i, cc := range clauses {
 		c.facts = maps.Clone(savedFacts)
 		c.nonEmpty = maps.Clone(savedNonEmpty)
 		c.nonNilErrs = maps.Clone(savedNonNil)
 		c.nonZero = maps.Clone(savedNonZero)
+		c.unique = maps.Clone(savedUnique)
+		c.moved = maps.Clone(savedMoved)
 		c.pending = clonePending(savedPending)
 		branches[i] = c.branch(func() {
 			for _, expr := range cc.List {
@@ -708,6 +783,14 @@ func (c *checker) switchStmt(n *ast.SwitchStmt) {
 				c.statement(st)
 			}
 		})
+		for obj := range mergedUnique {
+			if !c.unique[obj] {
+				delete(mergedUnique, obj)
+			}
+		}
+		for obj := range c.moved {
+			mergedMoved[obj] = true
+		}
 	}
 	plan := ".done"
 	for i := len(branches) - 1; i >= 0; i-- {
@@ -718,6 +801,8 @@ func (c *checker) switchStmt(n *ast.SwitchStmt) {
 	clear(c.nonEmpty)
 	c.nonNilErrs = make(map[types.Object]bool)
 	c.nonZero = make(map[types.Object]bool)
+	c.unique = mergedUnique
+	c.moved = mergedMoved
 	c.pending = c.keepUnmodified(savedPending, n.Body, nil)
 }
 
@@ -741,7 +826,7 @@ func (c *checker) lenVar(e ast.Expr) (types.Object, bool) {
 		return nil, false
 	}
 	a, ok := c.info.ObjectOf(id).(*types.Var)
-	if !ok || a.IsField() || !isSequence(a.Type()) {
+	if !ok || a.IsField() || !isSequence(c.objType(a)) {
 		return nil, false
 	}
 	return a, true
@@ -794,7 +879,7 @@ func (c *checker) upper(e ast.Expr) (pair, bool) {
 		return pair{}, false
 	}
 	i, ok := c.info.Uses[id].(*types.Var)
-	if !ok || i.Type() != types.Typ[types.Int] {
+	if !ok || c.objType(i) != types.Typ[types.Int] {
 		return pair{}, false
 	}
 	a, ok := c.lenVar(lenExpr)
@@ -888,7 +973,7 @@ func (c *checker) nonRefVar(e ast.Expr) (types.Object, bool) {
 		return nil, false
 	}
 	v, ok := c.info.Uses[id].(*types.Var)
-	if !ok || v.IsField() || c.handle(v.Type()) {
+	if !ok || v.IsField() || c.handle(c.objType(v)) {
 		return nil, false
 	}
 	return v, true
@@ -972,6 +1057,8 @@ func (c *checker) loop(n *ast.ForStmt) {
 		clear(c.nonEmpty)
 		clear(c.nonNilErrs)
 		clear(c.nonZero)
+		clear(c.unique)
+		savedMoved := maps.Clone(c.moved)
 		c.pending = nil
 		c.emit(".clear")
 		c.inLoop = true
@@ -994,6 +1081,8 @@ func (c *checker) loop(n *ast.ForStmt) {
 		clear(c.nonEmpty)
 		clear(c.nonNilErrs)
 		clear(c.nonZero)
+		clear(c.unique)
+		c.moved = savedMoved
 		c.pending = nil
 		c.emit(".loop " + body)
 		return
@@ -1003,6 +1092,8 @@ func (c *checker) loop(n *ast.ForStmt) {
 		clear(c.nonEmpty)
 		clear(c.nonNilErrs)
 		clear(c.nonZero)
+		clear(c.unique)
+		savedMoved := maps.Clone(c.moved)
 		c.pending = nil
 		c.emit(".clear")
 		init := n.Init.(*ast.AssignStmt)
@@ -1027,6 +1118,8 @@ func (c *checker) loop(n *ast.ForStmt) {
 		clear(c.nonEmpty)
 		clear(c.nonNilErrs)
 		clear(c.nonZero)
+		clear(c.unique)
+		c.moved = savedMoved
 		c.pending = nil
 		c.emit(".loop " + body)
 		return
@@ -1038,6 +1131,8 @@ func (c *checker) loop(n *ast.ForStmt) {
 	clear(c.nonEmpty)
 	clear(c.nonNilErrs)
 	clear(c.nonZero)
+	clear(c.unique)
+	savedMoved := maps.Clone(c.moved)
 	c.pending = nil
 	c.emit(".clear")
 	body := c.branch(func() {
@@ -1064,15 +1159,18 @@ func (c *checker) loop(n *ast.ForStmt) {
 	clear(c.nonEmpty)
 	clear(c.nonNilErrs)
 	clear(c.nonZero)
+	clear(c.unique)
+	c.moved = savedMoved
 	c.pending = nil
 	c.emit(".loop " + body)
 }
 
 func (c *checker) rangeLoop(n *ast.RangeStmt) {
-	srcType := c.info.TypeOf(n.X)
+	srcType := c.typeOf(n.X)
 	isIntRange := isIntegerType(srcType)
 	var src types.Object
 	isChanRange := false
+	isChanMove := false
 	if isIntRange {
 		c.expr(n.X)
 		if n.Value != nil {
@@ -1081,16 +1179,18 @@ func (c *checker) rangeLoop(n *ast.RangeStmt) {
 	} else {
 		src = c.variable(n.X)
 		c.requireReady(src, n.X)
-		switch types.Unalias(src.Type()).(type) {
+		st := c.objType(src)
+		switch u := types.Unalias(st).(type) {
 		case *types.Chan:
 			isChanRange = true
+			isChanMove = roleOf(c.prog, u.Elem()) == Private
 			if n.Value != nil {
 				c.reject(n.Value, "S17", "channel range produces at most one loop variable")
 			}
 		case *types.Slice, *types.Map:
-			c.emit(".atom (.alias " + c.reg(src) + " " + temporary(c.prog, src, n.X.Pos()) + ")")
+			c.borrow(src)
 		default:
-			if !isSequence(src.Type()) {
+			if !isSequence(st) {
 				c.reject(n.X, "S17", "range requires a slice, array, string, map, channel, or integer")
 			}
 		}
@@ -1107,7 +1207,11 @@ func (c *checker) rangeLoop(n *ast.RangeStmt) {
 				c.name(id)
 			}
 			kObj = c.variable(id)
-			if c.handle(kObj.Type()) {
+			if isChanMove {
+				if !c.isPrivateRef(kObj) {
+					c.reject(id, "S17", "range over handle channel produces a private handle")
+				}
+			} else if c.handle(c.objType(kObj)) {
 				c.reject(id, "S17", "range key must be pure data")
 			}
 		}
@@ -1122,7 +1226,7 @@ func (c *checker) rangeLoop(n *ast.RangeStmt) {
 				c.name(id)
 			}
 			vObj = c.variable(id)
-			if c.handle(vObj.Type()) {
+			if c.handle(c.objType(vObj)) {
 				c.reject(id, "S17", "range value must be pure data")
 			}
 		}
@@ -1131,19 +1235,29 @@ func (c *checker) rangeLoop(n *ast.RangeStmt) {
 	clear(c.nonEmpty)
 	clear(c.nonNilErrs)
 	clear(c.nonZero)
+	clear(c.unique)
+	savedMoved := maps.Clone(c.moved)
 	c.pending = nil
 	c.emit(".clear")
 	prevLoop := c.inLoop
 	c.inLoop = true
 	body := c.branch(func() {
 		if isChanRange {
-			c.touch(src, ".sync", nil, false)
-		}
-		if kObj != nil {
-			c.fresh(kObj)
-		}
-		if vObj != nil {
-			c.fresh(vObj)
+			if isChanMove && kObj != nil {
+				c.recvMove(src, kObj)
+			} else {
+				c.touch(src, ".sync", nil, false)
+				if kObj != nil {
+					c.fresh(kObj)
+				}
+			}
+		} else {
+			if kObj != nil {
+				c.fresh(kObj)
+			}
+			if vObj != nil {
+				c.fresh(vObj)
+			}
 		}
 		c.stmts(n.Body)
 	})
@@ -1152,6 +1266,8 @@ func (c *checker) rangeLoop(n *ast.RangeStmt) {
 	clear(c.nonEmpty)
 	clear(c.nonNilErrs)
 	clear(c.nonZero)
+	clear(c.unique)
+	c.moved = savedMoved
 	c.pending = nil
 	c.emit(".loop " + body)
 }
@@ -1165,6 +1281,8 @@ func (c *checker) selectStmt(n *ast.SelectStmt) {
 	savedNonEmpty := maps.Clone(c.nonEmpty)
 	savedNonNil := maps.Clone(c.nonNilErrs)
 	savedNonZero := maps.Clone(c.nonZero)
+	savedUnique := maps.Clone(c.unique)
+	savedMoved := maps.Clone(c.moved)
 	savedPending := clonePending(c.pending)
 
 	clauses := make([]*ast.CommClause, len(n.Body.List))
@@ -1177,11 +1295,15 @@ func (c *checker) selectStmt(n *ast.SelectStmt) {
 		clauses[i] = cc
 	}
 	branches := make([]string, len(clauses))
+	mergedUnique := maps.Clone(savedUnique)
+	mergedMoved := maps.Clone(savedMoved)
 	for i, cc := range clauses {
 		c.facts = maps.Clone(savedFacts)
 		c.nonEmpty = maps.Clone(savedNonEmpty)
 		c.nonNilErrs = maps.Clone(savedNonNil)
 		c.nonZero = maps.Clone(savedNonZero)
+		c.unique = maps.Clone(savedUnique)
+		c.moved = maps.Clone(savedMoved)
 		c.pending = clonePending(savedPending)
 		branches[i] = c.branch(func() {
 			if cc.Comm != nil {
@@ -1190,8 +1312,18 @@ func (c *checker) selectStmt(n *ast.SelectStmt) {
 				case *ast.SendStmt:
 					ch := c.variable(comm.Chan)
 					c.requireReady(ch, comm.Chan)
-					c.expr(comm.Value)
-					c.touch(ch, ".sync", nil, true)
+					if ct, ok := types.Unalias(c.objType(ch)).(*types.Chan); ok && roleOf(c.prog, ct.Elem()) == Private {
+						src := c.variable(comm.Value)
+						c.visited[un(comm.Value)] = true
+						c.moveToChan(ch, src, comm.Value)
+					} else {
+						if ct, ok := types.Unalias(c.objType(ch)).(*types.Chan); ok {
+							c.exprExpect(comm.Value, ct.Elem())
+						} else {
+							c.expr(comm.Value)
+						}
+						c.touch(ch, ".sync", nil, true)
+					}
 				case *ast.ExprStmt:
 					u, ok := un(comm.X).(*ast.UnaryExpr)
 					if !ok || u.Op != token.ARROW {
@@ -1212,7 +1344,8 @@ func (c *checker) selectStmt(n *ast.SelectStmt) {
 					c.visited[u] = true
 					ch := c.variable(u.X)
 					c.requireReady(ch, u.X)
-					c.touch(ch, ".sync", nil, false)
+					ct, _ := types.Unalias(c.objType(ch)).(*types.Chan)
+					isMove := ct != nil && roleOf(c.prog, ct.Elem()) == Private
 					id, ok := un(comm.Lhs[0]).(*ast.Ident)
 					if !ok {
 						c.reject(comm.Lhs[0], "S16", "select receive target must be a variable or _")
@@ -1222,11 +1355,21 @@ func (c *checker) selectStmt(n *ast.SelectStmt) {
 							c.name(id)
 						}
 						dst := c.variable(id)
-						if c.handle(dst.Type()) {
-							c.reject(id, "S16", "select receive destination must be pure data")
+						if isMove {
+							if !c.isPrivateRef(dst) {
+								c.reject(id, "S16", "select receive from handle channel requires a private handle destination")
+							}
+							c.recvMove(ch, dst)
+						} else {
+							if c.handle(c.objType(dst)) {
+								c.reject(id, "S16", "select receive destination must be pure data")
+							}
+							c.touch(ch, ".sync", nil, false)
+							c.fresh(dst)
 						}
-						c.fresh(dst)
 						c.kill(id)
+					} else {
+						c.touch(ch, ".sync", nil, false)
 					}
 				default:
 					c.reject(comm, "S16", "unsupported select comm clause")
@@ -1236,6 +1379,14 @@ func (c *checker) selectStmt(n *ast.SelectStmt) {
 				c.statement(st)
 			}
 		})
+		for obj := range mergedUnique {
+			if !c.unique[obj] {
+				delete(mergedUnique, obj)
+			}
+		}
+		for obj := range c.moved {
+			mergedMoved[obj] = true
+		}
 	}
 	plan := branches[len(branches)-1]
 	for i := len(branches) - 2; i >= 0; i-- {
@@ -1246,5 +1397,7 @@ func (c *checker) selectStmt(n *ast.SelectStmt) {
 	clear(c.nonEmpty)
 	c.nonNilErrs = make(map[types.Object]bool)
 	c.nonZero = make(map[types.Object]bool)
+	c.unique = mergedUnique
+	c.moved = mergedMoved
 	c.pending = c.keepUnmodified(savedPending, n.Body, nil)
 }

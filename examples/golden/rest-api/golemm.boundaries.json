@@ -1,0 +1,47 @@
+{
+  "opaque_types": [
+    {
+      "package": "github.com/go-chi/chi/v5",
+      "type": "Mux",
+      "pointer": true,
+      "mode": "shared"
+    }
+  ],
+  "contracts": [
+    {
+      "package": "github.com/go-chi/chi/v5",
+      "symbol": "NewRouter",
+      "returns": ["fresh_shared"]
+    },
+    {
+      "package": "github.com/go-chi/chi/v5",
+      "symbol": "Mux.Get",
+      "args": ["shared", "data", "callback"],
+      "return": "none"
+    },
+    {
+      "package": "github.com/go-chi/chi/v5",
+      "symbol": "Mux.Post",
+      "args": ["shared", "data", "callback"],
+      "return": "none"
+    },
+    {
+      "package": "github.com/go-chi/chi/v5",
+      "symbol": "Mux.Delete",
+      "args": ["shared", "data", "callback"],
+      "return": "none"
+    },
+    {
+      "package": "github.com/go-chi/chi/v5",
+      "symbol": "Mux.ServeHTTP",
+      "args": ["shared", "borrow", "borrow"],
+      "return": "none"
+    },
+    {
+      "package": "github.com/go-chi/chi/v5",
+      "symbol": "URLParam",
+      "args": ["borrow", "data"],
+      "return": "data"
+    }
+  ]
+}

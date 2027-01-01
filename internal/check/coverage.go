@@ -36,7 +36,7 @@ func structRole(prog *loader.Program, t types.Type) (Role, bool) {
 	return structRoleSeen(prog, t, nil)
 }
 
-func structRoleSeen(prog *loader.Program, t types.Type, seen map[*types.Named]bool) (Role, bool) {
+func structRoleSeen(prog *loader.Program, t types.Type, seen map[string]bool) (Role, bool) {
 	n, ok := types.Unalias(t).(*types.Named)
 	if !ok || n.Obj().Pkg() == nil {
 		return Value, false
@@ -48,14 +48,15 @@ func structRoleSeen(prog *loader.Program, t types.Type, seen map[*types.Named]bo
 	if !ok || st.NumFields() == 0 {
 		return Value, false
 	}
-	if seen[n] {
+	key := loader.TypeKey(n)
+	if seen[key] {
 		return Private, true
 	}
 	if seen == nil {
-		seen = make(map[*types.Named]bool)
+		seen = make(map[string]bool)
 	}
-	seen[n] = true
-	defer delete(seen, n)
+	seen[key] = true
+	defer delete(seen, key)
 
 	hasChannel := false
 	for i := 0; i < st.NumFields(); i++ {
@@ -77,7 +78,7 @@ func roleOf(prog *loader.Program, t types.Type) Role {
 	return roleOfSeen(prog, t, nil)
 }
 
-func roleOfSeen(prog *loader.Program, t types.Type, seen map[*types.Named]bool) Role {
+func roleOfSeen(prog *loader.Program, t types.Type, seen map[string]bool) Role {
 	if t == nil {
 		return Value
 	}
@@ -153,7 +154,7 @@ func (c *checker) coverage(f *ast.File) {
 			if x.Op != token.ARROW && x.Op != token.AND {
 				return true
 			}
-		case ast.Stmt, *ast.CallExpr, *ast.IndexExpr, *ast.SelectorExpr:
+		case ast.Stmt, *ast.CallExpr, *ast.IndexExpr, *ast.IndexListExpr, *ast.SelectorExpr, *ast.FuncLit:
 		default:
 			return true
 		}

@@ -55,6 +55,10 @@ structure Use where
 inductive Op where
   | fresh (k : Reg)
   | alias (src dst : Reg)
+  | borrow (x : Reg)
+  | move (ch src : Reg)
+  | transferOut (src : Reg)
+  | recvMove (ch dst : Reg)
   | drop (k : Reg)
   | guard (i a : Reg)
   | zero (i : Reg)
@@ -72,29 +76,44 @@ structure Flow where
   fact : Reg → Reg → Prop
   nonneg : Reg → Prop
   room : Reg → Prop
+  unique : Reg → Prop
 
-def empty : Flow := ⟨fun _ => False, fun _ _ => False, fun _ => False, fun _ => False⟩
+def empty : Flow :=
+  ⟨fun _ => False, fun _ _ => False, fun _ => False, fun _ => False, fun _ => False⟩
 
-def Flow.put (f : Flow) (k : Reg) (alive : Prop) (low : Prop := False) : Flow where
+def Flow.put (f : Flow) (k : Reg) (alive : Prop) (low : Prop := False) (uniq : Prop := False) : Flow where
   active j := if j = k then alive else f.active j
   fact i a := i ≠ k ∧ a ≠ k ∧ f.fact i a
   nonneg j := if j = k then low else f.nonneg j
   room j := j ≠ k ∧ f.room j
+  unique j := if j = k then uniq else f.unique j
+
+def Flow.unalias (f : Flow) (x : Reg) : Flow :=
+  { f with unique := fun j => j ≠ x ∧ f.unique j }
 
 def Flow.learn (f : Flow) (i a : Reg) : Flow :=
   { f with fact := fun j b => (j = i ∧ b = a) ∨ f.fact j b,
            room := fun j => j = i ∨ f.room j }
 
 def after (f : Flow) : Op → Flow
-  | .fresh k | .alias _ k | .push _ k | .grow _ k => f.put k True
-  | .drop k => f.put k False
+  | .fresh k => f.put k True False (k.ty.kind ≠ .channel)
+  | .alias x y => (f.unalias x).put y True False False
+  | .borrow _ => f
+  | .move _ x | .transferOut x => f.put x False False False
+  | .recvMove _ dst => f.put dst True False (dst.ty.kind ≠ .channel)
+  | .drop k => f.put k False False False
   | .guard i a | .test i a => f.learn i a
-  | .zero i | .inc i => f.put i True True
+  | .zero i | .inc i => f.put i True True False
+  | .push x y =>
+      if x = y then f.put y True False (f.unique x)
+      else (f.unalias x).put y True False False
+  | .grow _ y => f.put y True False (y.ty.kind ≠ .channel)
   | _ => f
 
 def Flow.Weakens (f r : Flow) : Prop :=
   (∀ k, r.active k → f.active k) ∧ (∀ i a, r.fact i a → f.fact i a) ∧
-  (∀ i, r.nonneg i → f.nonneg i) ∧ (∀ i, r.room i → f.room i)
+  (∀ i, r.nonneg i → f.nonneg i) ∧ (∀ i, r.room i → f.room i) ∧
+  (∀ k, r.unique k → f.unique k)
 
 def sequence (k : Kind) : Prop :=
   k = .buffer ∨ k = .text ∨ ∃ n, k = .array n
@@ -122,6 +141,12 @@ def allowed (f : Flow) (u : Use) : Prop :=
 def check (f : Flow) : Op → Prop
   | .alias x y => f.active x ∧ y.ty = x.ty ∧ shareable x.ty.kind ∧
                    (y.thread = x.thread ∨ x.ty.kind = .channel)
+  | .borrow x => f.active x ∧ shareable x.ty.kind
+  | .move ch x => f.active ch ∧ ch.ty.kind = .channel ∧ f.active x ∧ f.unique x ∧
+                   shareable x.ty.kind ∧ x.ty.kind ≠ .channel
+  | .transferOut x => f.active x ∧ f.unique x ∧ shareable x.ty.kind ∧ x.ty.kind ≠ .channel
+  | .recvMove ch dst => f.active ch ∧ ch.ty.kind = .channel ∧
+                        shareable dst.ty.kind ∧ dst.ty.kind ≠ .channel
   | .guard i a => usable f i a
   | .test i a => usable f i a ∧ f.nonneg i
   | .zero i => f.active i ∧ i.ty.kind = .integer
@@ -141,7 +166,7 @@ structure Info where
 abbrev Heap := Nat → Info
 
 inductive Life where
-  | unused | live | dead
+  | unused | live | transit | dead
   deriving DecidableEq, Repr
 
 structure Value where
@@ -152,15 +177,19 @@ structure Value where
 
 structure State where
   life : Nat → Life
+  owner : Nat → Nat
   reg : Reg → Value
 
-def initial : State := ⟨fun _ => .unused, fun _ => ⟨0, 0, 0⟩⟩
+def initial : State := ⟨fun _ => .unused, fun _ => 0, fun _ => ⟨0, 0, 0⟩⟩
 
 def State.set (s : State) (k : Reg) (v : Value) : State :=
   { s with reg := fun j => if j = k then v else s.reg j }
 
 def State.mark (s : State) (o : Nat) (l : Life) : State :=
   { s with life := fun p => if p = o then l else s.life p }
+
+def State.own (s : State) (o : Nat) (th : Nat) : State :=
+  { s with owner := fun p => if p = o then th else s.owner p }
 
 def fixedSize (t : Kind) (n : Nat) : Prop :=
   (∀ m, t = .array m → n = m) ∧
@@ -173,8 +202,16 @@ structure Alloc (h : Heap) (s : State) (k : Reg) (v : Value) : Prop where
   size : fixedSize k.ty.kind v.len
   bounded : v.len ≤ maxInt
 
+structure RecvTransfer (h : Heap) (s : State) (k : Reg) (v : Value) : Prop where
+  inTransit : s.life v.id = .transit
+  positive : 0 < v.id
+  metadata : (h v.id).ty = k.ty
+  fits : v.len ≤ (h v.id).extent
+  bounded : (h v.id).extent ≤ maxInt
+  size : fixedSize k.ty.kind v.len
+
 def install (s : State) (k : Reg) (v : Value) : State :=
-  (s.mark v.id .live).set k v
+  ((s.mark v.id .live).own v.id k.thread).set k v
 
 def nextWord (w : Int) : Int :=
   if w = (maxInt : Int) then -9223372036854775808 else w + 1
@@ -184,6 +221,10 @@ def nextWord (w : Int) : Int :=
 inductive Step (h : Heap) : State → Op → State → Prop where
   | fresh {s k v} : Alloc h s k v → Step h s (.fresh k) (install s k v)
   | alias {s x y} : Step h s (.alias x y) (s.set y (s.reg x))
+  | borrow {s x} : Step h s (.borrow x) s
+  | move {s ch x} : Step h s (.move ch x) ((s.mark (s.reg x).id .transit).set x ⟨0,0,0⟩)
+  | transferOut {s x} : Step h s (.transferOut x) ((s.mark (s.reg x).id .transit).set x ⟨0,0,0⟩)
+  | recvMove {s ch dst v} : RecvTransfer h s dst v → Step h s (.recvMove ch dst) (install s dst v)
   | drop {s k} : Step h s (.drop k) (s.set k ⟨0,0,0⟩)
   | guard {s i a} : 0 ≤ (s.reg i).word → (s.reg i).word < ((s.reg a).len : Int) →
       Step h s (.guard i a) s
@@ -194,7 +235,8 @@ inductive Step (h : Heap) : State → Op → State → Prop where
   | push {s x y} : (s.reg x).len < (h (s.reg x).id).extent →
       Step h s (.push x y) (s.set y { s.reg x with len := (s.reg x).len + 1 })
   | grow {s x y v} : Alloc h s y v → (s.reg x).len < v.len →
-      Step h s (.grow x y) ((s.mark v.id .live).set y {v with len := (s.reg x).len + 1})
+      Step h s (.grow x y)
+        (((s.mark v.id .live).own v.id y.thread).set y {v with len := (s.reg x).len + 1})
   | collect {s o} : s.life o = .live → (∀ k, (s.reg k).id ≠ o) →
       Step h s (.collect o) (s.mark o .dead)
   | skip {s} : Step h s .skip s

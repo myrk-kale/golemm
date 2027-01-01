@@ -1,4 +1,4 @@
-# golemm 0.4 language reference
+# golemm 0.5 language reference
 
 [Project](../README.md) · [Full normative grammar in Portuguese](research/subset.pt-BR.md) · [Verification](verification.md)
 
@@ -26,9 +26,9 @@ D = B | error | struct{} | O_val | [N]D | S_data
 O_conf = opaque external confined handle (e.g. *os.File, http.ResponseWriter, *http.Request, *bytes.Buffer, *sql.Rows, context.CancelFunc)
 S_conf = struct with ≥1 H field (or nested S_conf) and no uninitialized zero value
 H = *D | *S_conf | []D | map[K]D | O_conf | S_conf
-O_shr = opaque external thread-safe handle (e.g. context.Context, *http.ServeMux, *http.Server, *http.Client, *sql.DB, *slog.Logger, *sync.WaitGroup, *atomic.Int64, *regexp.Regexp)
+O_shr = opaque external thread-safe handle (e.g. context.Context, *http.ServeMux, *http.Server, *http.Client, *sql.DB, *slog.Logger, *sync.WaitGroup, *atomic.Int64, *regexp.Regexp, *gsync.Locked[T])
 S_shr = immutable struct whose fields are all D or C (at least one C field)
-C = chan D | <-chan D | chan<- D | O_shr | S_shr
+C = chan D | <-chan D | chan<- D | chan H | <-chan H | chan<- H | O_shr | S_shr
 T = D | H | C
 ~~~
 
@@ -37,9 +37,9 @@ T = D | H | C
 - `S_conf` (Confined struct): contains one or more private handle fields (`[]D`, `map[K]D`, `*D`, `O_conf`, or nested `S_conf`); goroutine-confined like `H`. Zero initialization (`var s S_conf`) is rejected and every handle field must be explicitly initialized in composite literals (`S_conf{...}`) to preserve `NoNil`.
 - `S_shr` (Shared struct): contains only `D` and `C` fields (at least one `C`, such as `*sql.DB`, `*slog.Logger`, `*atomic.Int64`, `chan struct{}`); fields are immutable after construction, zero initialization is rejected, every `C` field must be initialized at construction, and values of `S_shr` can safely cross goroutine boundaries and act as bound method callback receivers.
 
-`DefinedBasic` is a package-level named basic type (e.g. `type OrderID int64`). `K` is any comparable scalar key type (`I`, `F`, `bool`, `string`, `DefinedBasic`, or `O_val`). `byte` (`uint8`) and `rune` (`int32`) are accepted. No type aliases (`type X = Y`), struct embedding, type parameters (generics), arbitrary interfaces, function types (except `context.CancelFunc`), complex numbers, `uintptr` or variadic user functions.
+`DefinedBasic` is a package-level named basic type (e.g. `type OrderID int64`). `K` is any comparable scalar key type (`I`, `F`, `bool`, `string`, `DefinedBasic`, or `O_val`). `byte` (`uint8`) and `rune` (`int32`) are accepted. **Monomorphized generics** are supported for user structs, functions and methods (e.g. `Result[T]`, `WorkerPool[In, Out]`, `FilterOK[T]`), as well as stdlib/runtime generic packages (`slices.*`, `maps.*`, `pkg/gsync.Locked[T]`), with concrete instantiation depth bounded to 16. No type aliases (`type X = Y`), struct embedding, arbitrary interfaces, complex numbers, `uintptr` or variadic user functions.
 
-**S06 · Transport.** A `D` value contains only pure data, recursively (`error`, `struct{}` and `O_val` are immutable value types). Copying a string may share immutable bytes. `H` (including `S_conf` and confined opaque handles `O_conf`) may alias within one goroutine only. Only `C` (directional or bidirectional channels of `D`, thread-safe shared opaque handles `O_shr`, and immutable Shared structs `S_shr`) may cross a goroutine boundary as a handle. Channel elements are `D` (including `struct{}`).
+**S06 · Transport.** A `D` value contains only pure data, recursively (`error`, `struct{}` and `O_val` are immutable value types). Copying a string may share immutable bytes. `H` (including `S_conf` and confined opaque handles `O_conf`) may alias within one goroutine only, except when **moved linearly** via `chan H` or an `ArgMode.move` boundary (see S21). Only `C` (channels of `D` or `H`, thread-safe shared opaque handles `O_shr`, `*gsync.Locked[T]`, and immutable Shared structs `S_shr`) may cross a goroutine boundary as a handle.
 
 **S07 · Declarations.** At package scope use struct declarations, named basic types, single or grouped `const (...)` declarations (including `iota`), named functions, and methods on internal named types (`func (r S) M(...)` or `func (r *S) M(...)`). Multi-name parameter lists (`a, b int`) and multiple unnamed results (`(D, error)`) are supported. Synchronous calls and returns may carry `H` or `C`. Direct and mutual recursion are permitted. No `init` functions or named results.
 
@@ -90,9 +90,9 @@ statement = block | var x D | var x [T] = r | x := r | x = r
           | break | continue | return [e, ...]
 ~~~
 
-**S13 · Initialization and control.** Short declarations introduce new variables (or redeclare at least one new variable in multi-assign). Only `D` may use implicit zero initialization. Every `H` or `C` comes from a valid constructor, copy, argument or validated call result. Compound assignments (`+=`, `-=`, `*=`, `&=`, `|=`, `^=`, `&^=`, `<<=`, `>>=`, `/=`, `%=`) and `++`/`--` work on variables, struct fields, dereferenced pointers, array/slice elements and map entries. `defer` is allowed at function scope and rejected inside loops. Unlabeled `break` and `continue` are allowed inside loops (including inside `select` within a loop). Multi-value assignments support calls, `v, ok := m[k]`, and `v, ok := <-ch`, with `_` to discard unwanted results. No closures, labeled breaks, `fallthrough`, `goto`, `panic` or `recover`.
+**S13 · Initialization and control.** Short declarations introduce new variables (or redeclare at least one new variable in multi-assign). Only `D` may use implicit zero initialization. Every `H` or `C` comes from a valid constructor, copy, argument or validated call result. Compound assignments (`+=`, `-=`, `*=`, `&=`, `|=`, `^=`, `&^=`, `<<=`, `>>=`, `/=`, `%=`) and `++`/`--` work on variables, struct fields, dereferenced pointers, array/slice elements and map entries. `defer` is allowed at function scope and rejected inside loops. Unlabeled `break` and `continue` are allowed inside loops (including inside `select` within a loop). Multi-value assignments support calls, `v, ok := m[k]`, and `v, ok := <-ch` (for both `chan D` and linear `chan H`), with `_` to discard unwanted results. **Pure/shared closures** (`func(...) { ... }`) are supported as callback arguments when every captured variable is effectively final (never mutated) and has role `D` or `C` (never `H`); each closure is lambda-lifted to a verified internal function. No labeled breaks, `fallthrough`, `goto`, `panic` or `recover`.
 
-**S14 · Concurrency.** Launch only a named function (no results) with parameters of type `D` or `C` (channels and thread-safe shared opaque handles `O_shr`). Private handles (`*D`, `[]D`, `map[K]D`, confined opaque handles `O_conf`) can never cross `go`. Directional channels (`<-chan D`, `chan<- D`), `close(ch)`, `for v := range ch`, `v, ok := <-ch` and non-empty `select` (with channel send/receive/default) are supported.
+**S14 · Concurrency.** Launch only a named function (no results) with parameters of type `D` or `C` (channels, `*gsync.Locked[T]`, `O_shr` and `S_shr`). Private handles (`*D`, `[]D`, `map[K]D`, `O_conf`, `S_conf`) can never cross `go` or be captured by a closure; to hand a private handle to another goroutine, transfer exclusive ownership through a `chan H` (S21) or wrap it in `gsync.NewLocked(state)`. Directional channels (`<-chan T`, `chan<- T`), `close(ch)`, `for v := range ch`, `v, ok := <-ch` and non-empty `select` (with channel send/receive/default) are supported.
 
 ## Bounds, fallible handles and verdict
 
@@ -119,18 +119,22 @@ statement = block | var x D | var x [T] = r | x := r | x = r
 
 **S20 · External call contracts and stdlib registry.** External packages (Go standard library and third-party modules) are trusted dependencies whose implementations are not analyzed by golemm. Cross-package writes of external package variables and reads of unaudited globals are rejected. External base/value constants (e.g. `http.StatusOK`, `time.Second`, `math.MaxInt32`) and audited read-only globals (`sql.ErrNoRows`, `os.Stdout`, `http.DefaultClient`, etc.) are allowed. Every external call, opaque field read and opaque constructor must satisfy a boundary contract from one of three sources:
 
-1. **Built-in audited stdlib registry** ([internal/loader/stdlib.go](../internal/loader/stdlib.go)): ships pre-audited opaque types (`value`, `confined`, `shared`, `allocatable`), audited opaque fields, read-only globals, opaque constructors and ~180 boundary contracts covering `net/http`, `net/url`, `encoding/json`, `encoding/base64`, `encoding/csv`, `encoding/hex`, `database/sql`, `context`, `log/slog`, `os`, `os/signal`, `flag`, `io`, `bufio`, `bytes`, `strings`, `fmt`, `sort`, `slices`, `strconv`, `time`, `errors`, `regexp`, `sync`, `sync/atomic`, `crypto/sha256` and `crypto/hmac`.
-2. **Implicit pure-data contract**: any synchronous call to an external function whose signature uses only pure data (`D`, including `...D`/`...any` when arguments are `D`) and returns only `D`/`error` is admitted automatically (covering packages such as `math`, `math/bits`, `math/rand/v2`, `path/filepath`).
-3. **Explicit manifest (`golemm.boundaries.json` or `-boundaries`)**: declares additional `opaque_types`, `opaque_fields` and `contracts` for third-party packages or stdlib symbols outside the built-in registry. `golemm boundaries init` scaffolds a draft manifest with `"review_required": true` on every generated entry; `golemm check` rejects any manifest containing `"review_required": true` (fail-closed) until a human reviews and removes the flag.
+1. **Built-in audited stdlib & `pkg/gsync` registry** ([internal/loader/stdlib.go](../internal/loader/stdlib.go)): ships pre-audited opaque types (`value`, `confined`, `shared`, `allocatable`), audited opaque fields, read-only globals, opaque constructors (`&http.Server{}`, `&http.Client{}`, `&http.Transport{}`, `&tls.Config{}`) and contracts covering `github.com/myrk-kale/golemm/pkg/gsync`, `net`, `net/http`, `net/url`, `crypto/tls`, `crypto/x509`, `crypto/sha1`, `crypto/sha256`, `crypto/hmac`, `hash`, `encoding/binary`, `encoding/json`, `encoding/base64`, `encoding/csv`, `encoding/hex`, `compress/gzip`, `database/sql`, `context`, `log/slog`, `os`, `os/signal`, `io`, `io/fs`, `path/filepath`, `flag`, `bufio`, `bytes`, `strings`, `fmt`, `sort`, `slices`, `maps`, `strconv`, `time`, `errors`, `regexp`, `sync` and `sync/atomic`.
+2. **Verified dependency certificates (`-dep-cert` or auto-discovered `golemm.cert.json`)**: external Go packages carrying a valid `golemm/0.5` certificate (verified fail-closed for matching source digests, profile, Go toolchain and Lean `TheoryID`) expose their verified `exports` automatically as trusted contracts without manual boundary manifests.
+3. **Implicit pure-data contract**: any synchronous call to an external function whose signature uses only pure data (`D`, including `...D`/`...any` when arguments are `D`) and returns only `D`/`error` is admitted automatically (covering packages such as `math`, `math/bits`, `math/rand/v2`, `path/filepath`).
+4. **Explicit manifest (`golemm.boundaries.json` or `-boundaries`)**: declares additional `opaque_types`, `opaque_fields`, `opaque_constructors` (supporting `data`, `read`, `borrow`, `move`, `channel`/`shared` and `callback` fields, e.g. `&cobra.Command{RunE: ...}`) and `contracts` for third-party packages outside the built-in registry. `golemm boundaries init` scaffolds a draft manifest with `"review_required": true` on every generated entry; `golemm check` rejects any manifest containing `"review_required": true` (fail-closed) until a human reviews and removes the flag.
 
 Argument modes:
 - `data`: pure data `D` only.
 - `read`: pure data `D` or borrowed private handle `H` (e.g. `json.Marshal`); never allowed across `go`.
 - `borrow`: private/confined handle `H` borrowed synchronously; never allowed across `go`.
-- `channel` / `shared`: channel, thread-safe shared opaque handle `O_shr`, or immutable Shared struct `S_shr`; may cross `go` if `allow_spawn: true`.
-- `callback`: top-level verified internal function **or** bound method on a value (`D`) or Shared (`S_shr`) receiver (never a closure or private/Confined receiver); Lean proves both callback membership (`callbacks_verified`) and zero private capture (`methodCallback_no_private_capture`).
+- `move`: uniquely owned private handle `H` whose ownership is permanently consumed by the callee (e.g. `gsync.NewLocked(state)`); rejected if aliased or reused after the call (`S21`).
+- `channel` / `shared`: channel, thread-safe shared opaque handle `O_shr`, `*gsync.Locked[T]`, or immutable Shared struct `S_shr`; may cross `go` if `allow_spawn: true`.
+- `callback`: top-level verified internal function, bound method on a value (`D`) or Shared (`S_shr`) receiver, **or** pure/shared closure capturing only effectively-final `D`/`C` variables; Lean proves callback membership (`callbacks_verified`) and zero private capture (`methodCallback_no_private_capture`, `closureCallback_no_private_capture`).
 
 Return modes: `none`, `data`, `error`, `fresh_handle`, `fresh_channel`, `fresh_shared`, and fallible pairs (`fallible_handle` / `fallible_channel` / `fallible_shared` paired with `error`, which remain uninitialized until `err == nil` is checked).
+
+**S21 · Linear ownership and move semantics.** Sending a private handle `h` on a channel (`ch <- h`, including inside `select`) or passing it to an `ArgMode.move` boundary (such as `gsync.NewLocked(h)`) requires `h` to be **uniquely owned** (freshly allocated or received via linear channel move, with no surviving local alias—borrowed parameters and aliased variables are rejected). The move consumes `h` via `.move` / `.transferOut` in the formal effect model; any subsequent read, write, send or return of `h` on that path is rejected with `S21` (`use of moved handle`), and `h` is retired in Lean (`sendMove_consumes_handle`, `noUseAfterMove`, `noMoveAfterAlias`). Receiving from `chan H` (`h := <-ch`, `h, ok := <-ch`, `for h := range ch`) yields a fresh, uniquely owned handle in the receiving goroutine (`.recvMove`).
 
 ## Common boundary cases
 
@@ -138,14 +142,18 @@ Return modes: `none`, `data`, `error`, `fresh_handle`, `fresh_channel`, `fresh_s
 |---|---|
 | `go worker(ctx, jobs, results)` with `context.Context` and channels | Accepted |
 | `go mutate(p)` or `go process(buf)` with `*T` or `[]T` | S14 |
+| `ch <- buf` (unique `[]byte` transferred over `chan []byte`, not used after) | Accepted (S21 linear move) |
+| `ch <- buf; _ = buf[0]` (use after linear channel move) | S21 (use of moved handle) |
+| `alias := buf; ch <- buf` (sending aliased handle over `chan []byte`) | S21 (handle not uniquely owned) |
+| `st := gsync.NewLocked(initState); st.With(func(s *State) { ... })` | Accepted (`pkg/gsync` + move + pure closure) |
+| `st.With(func(s *State) { _ = localSlice[0] })` (closure captures `H`) | S14 (private handle capture) |
 | `f, err := os.Open(p); if err != nil { return }; defer f.Close()` | Accepted (built-in S20 + fallible guard) |
 | `f, err := os.Open(p); defer f.Close(); if err != nil { return }` | S20 (handle used before `err == nil`) |
 | `err.Error()` without `if err != nil` | S09 |
-| `mux.HandleFunc("GET /health", handleHealth)` (top-level function) | Accepted (`callback` verified in Lean) |
-| `mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {})` | S20 (closures forbidden) |
+| `mux.HandleFunc("GET /health", app.handleHealth)` (bound method on `S_shr`) | Accepted (`callback` verified in Lean) |
 | `raw, err := json.Marshal(payload)` on data struct or slice | Accepted (`read` mode) |
 | `s[i]` after `s = append(s, v)` inside a guard | S15 (S18 invalidates `(i, s)`) |
-| `external.Process(buf)` without `golemm.boundaries.json` | S20 (fail-closed) |
+| `external.Process(buf)` without `golemm.boundaries.json` or `-dep-cert` | S20 (fail-closed) |
 | `import "unsafe"` or reading `os.Args` | S02 / S20 |
 
 The [regression cases](../internal/check/check_test.go), [production end-to-end tests](../main_test.go) and [running example](../examples/pipeline/main.go) are useful when changing a rule.

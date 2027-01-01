@@ -1,0 +1,60 @@
+{
+  "opaque_types": [
+    {
+      "package": "google.golang.org/grpc",
+      "type": "Server",
+      "pointer": true,
+      "mode": "shared"
+    },
+    {
+      "package": "google.golang.org/protobuf/types/known/wrapperspb",
+      "type": "BytesValue",
+      "pointer": true,
+      "mode": "confined",
+      "allocatable": true
+    }
+  ],
+  "contracts": [
+    {
+      "package": "google.golang.org/grpc",
+      "symbol": "NewServer",
+      "returns": ["fresh_shared"]
+    },
+    {
+      "package": "google.golang.org/grpc",
+      "symbol": "Server.Serve",
+      "args": ["shared", "borrow"],
+      "returns": ["error"]
+    },
+    {
+      "package": "google.golang.org/grpc",
+      "symbol": "Server.GracefulStop",
+      "args": ["shared"],
+      "return": "none"
+    },
+    {
+      "package": "google.golang.org/protobuf/types/known/wrapperspb",
+      "symbol": "Bytes",
+      "args": ["borrow"],
+      "returns": ["fresh_handle"]
+    },
+    {
+      "package": "google.golang.org/protobuf/types/known/wrapperspb",
+      "symbol": "BytesValue.GetValue",
+      "args": ["borrow"],
+      "returns": ["fresh_handle"]
+    },
+    {
+      "package": "google.golang.org/protobuf/proto",
+      "symbol": "Marshal",
+      "args": ["borrow"],
+      "returns": ["fallible_handle", "error"]
+    },
+    {
+      "package": "google.golang.org/protobuf/proto",
+      "symbol": "Unmarshal",
+      "args": ["borrow", "borrow"],
+      "returns": ["error"]
+    }
+  ]
+}
